@@ -11,7 +11,7 @@ import requests
 from google.oauth2 import service_account
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaIoBaseDownload
-from PIL import Image, ImageOps
+from PIL import Image, ImageCms, ImageOps
 from PIL.ExifTags import TAGS, GPSTAGS
 from pillow_heif import register_heif_opener
 
@@ -31,7 +31,7 @@ def get_gdrive_service():
         creds = service_account.Credentials.from_service_account_info(key_dict, scopes=SCOPES)
         return build('drive', 'v3', credentials=creds, cache_discovery=False)
     except Exception as e:
-        print(f"❌ ПОМИЛКА ініціалізації Google Drive: {e}")
+        print(f"❌ ПОМИЛКА ініціалізації Google Drive: {e}", flush=True)
         sys.exit(1)
 
 # =====================================================================
@@ -184,12 +184,13 @@ def get_location_data(lat, lon, mode='family', retries=3):
 
             res_tuple = (display_location, group_location)
             _GEO_CACHE[cache_key] = res_tuple
+            time.sleep(1.1)  # Поважаємо ліміт запитів Nominatim (1 req/sec)
             return res_tuple
         except Exception as e:
             if attempt < retries:
                 time.sleep(attempt * 2)
             else:
-                print(f"   ⚠️ OSM геокодування не вдалося: {e}")
+                print(f"   ⚠️ OSM геокодування не вдалося: {e}", flush=True)
 
     return "", ""
 
@@ -250,7 +251,7 @@ def download_file_with_retry(service, file_id, local_path, file_name, retries=3)
             return True
         except Exception as e:
             if attempt == retries - 1:
-                print(f"   ❌ Помилка завантаження {file_name}: {e}")
+                print(f"   ❌ Помилка завантаження {file_name}: {e}", flush=True)
             if os.path.exists(local_path):
                 try:
                     os.remove(local_path)
@@ -259,74 +260,111 @@ def download_file_with_retry(service, file_id, local_path, file_name, retries=3)
             time.sleep(2 * (attempt + 1))
     return False
 
+def _to_srgb_rgb(img):
+    """Коректно переводить зображення (включно з HEIC / Display P3 / ICC) у повноцінний кольоровий RGB sRGB."""
+    img = ImageOps.exif_transpose(img)
+    icc_bytes = img.info.get('icc_profile')
+    if icc_bytes:
+        try:
+            src_profile = ImageCms.ImageCmsProfile(io.BytesIO(icc_bytes))
+            dst_profile = ImageCms.createProfile('sRGB')
+            img = ImageCms.profileToProfile(img, src_profile, dst_profile, outputMode='RGB')
+            return img
+        except Exception:
+            pass
+    if img.mode != 'RGB':
+        img = img.convert('RGB')
+    return img
+
 def compress_photo_like_telegram(input_path, max_dim=2560, max_size_bytes=9.5 * 1024 * 1024):
     """
-    Перекодовує фото у стандартний JPEG до 2560px по довшій стороні.
+    Коректно обробляє фото (включно з кольоровими HEIC) та готує стандартний JPEG до 2560px.
     Повертає (шлях_до_файлу, send_as_doc).
     """
     base_out = os.path.join('downloaded', 'tg_' + os.path.basename(input_path).rsplit('.', 1)[0])
-    ffmpeg_out = base_out + '_ff.jpg'
-    pil_out = base_out + '_pil.jpg'
-    
+    out_path = base_out + '.jpg'
+    lower_in = input_path.lower()
+
+    # Для HEIC/HEIF та складних форматів одразу використовуємо Pillow з коректним профілем кольорів
+    if lower_in.endswith(('.heic', '.heif')):
+        try:
+            with Image.open(input_path) as img:
+                rgb_img = _to_srgb_rgb(img)
+                w, h = rgb_img.size
+                if w > max_dim or h > max_dim:
+                    if w > h:
+                        new_w = max_dim
+                        new_h = max(2, int(h * (max_dim / w)))
+                    else:
+                        new_h = max_dim
+                        new_w = max(2, int(w * (max_dim / h)))
+                    rgb_img = rgb_img.resize((new_w, new_h), Image.Resampling.LANCZOS)
+
+                rgb_img.save(out_path, 'JPEG', quality=85, progressive=False, optimize=True)
+                if os.path.getsize(out_path) > max_size_bytes:
+                    q = 72
+                    while os.path.getsize(out_path) > max_size_bytes and q >= 35:
+                        rgb_img.save(out_path, 'JPEG', quality=q, progressive=False, optimize=True)
+                        q -= 12
+
+                w2, h2 = rgb_img.size
+                send_as_doc = (w2 < 10 or h2 < 10 or (w2 / h2) > 10 or (h2 / w2) > 10 or os.path.getsize(out_path) > max_size_bytes)
+                return out_path, send_as_doc
+        except Exception as e:
+            print(f"   ⚠️ Помилка обробки HEIC {os.path.basename(input_path)}: {e}", flush=True)
+            return input_path, True
+
+    # Для стандартних фото (JPG, PNG, WEBP тощо) — FFmpeg із авторотацією та чистим JPEG
     vf_scale = f"scale='if(gt(iw,ih),min({max_dim},iw),-2)':'if(gt(iw,ih),-2,min({max_dim},ih))'"
     cmd = [
         'ffmpeg', '-y', '-i', input_path,
         '-vf', vf_scale,
         '-f', 'image2',
         '-pix_fmt', 'yuv420p',
-        '-q:v', '5',
+        '-q:v', '4',
         '-map_metadata', '-1',
-        ffmpeg_out
+        out_path
     ]
     subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    
-    final_path = None
-    if os.path.exists(ffmpeg_out) and os.path.getsize(ffmpeg_out) > 1024:
-        final_path = ffmpeg_out
-    else:
+
+    if not (os.path.exists(out_path) and os.path.getsize(out_path) > 1024):
         try:
             with Image.open(input_path) as img:
-                img = ImageOps.exif_transpose(img)
-                if img.mode != 'RGB':
-                    img = img.convert('RGB')
-                    
-                w, h = img.size
+                rgb_img = _to_srgb_rgb(img)
+                w, h = rgb_img.size
                 if w > max_dim or h > max_dim:
                     if w > h:
                         new_w = max_dim
-                        new_h = max(2, (int(h * (max_dim / w)) // 2) * 2)
+                        new_h = max(2, int(h * (max_dim / w)))
                     else:
                         new_h = max_dim
-                        new_w = max(2, (int(w * (max_dim / h)) // 2) * 2)
-                    img = img.resize((new_w, new_h), Image.Resampling.LANCZOS)
-                
-                clean_img = Image.new('RGB', img.size)
-                clean_img.paste(img)
-                clean_img.save(pil_out, 'JPEG', quality=82, progressive=False, optimize=False)
-                final_path = pil_out
+                        new_w = max(2, int(w * (max_dim / h)))
+                    rgb_img = rgb_img.resize((new_w, new_h), Image.Resampling.LANCZOS)
+                rgb_img.save(out_path, 'JPEG', quality=85, progressive=False, optimize=True)
         except Exception as e:
-            print(f"   ⚠️ Помилка оптимізації фото {os.path.basename(input_path)}: {e}")
+            print(f"   ⚠️ Помилка оптимізації фото {os.path.basename(input_path)}: {e}", flush=True)
             return input_path, True
 
     send_as_doc = False
     try:
-        with Image.open(final_path) as check_img:
+        with Image.open(out_path) as check_img:
             w, h = check_img.size
             if w < 10 or h < 10 or (w / h) > 10 or (h / w) > 10:
                 send_as_doc = True
-                
-        if os.path.getsize(final_path) > max_size_bytes and not send_as_doc:
-            with Image.open(final_path) as img:
-                q = 70
-                while os.path.getsize(final_path) > max_size_bytes and q >= 30:
-                    img.save(final_path, 'JPEG', quality=q, progressive=False, optimize=False)
-                    q -= 15
-            if os.path.getsize(final_path) > max_size_bytes:
+
+        if os.path.getsize(out_path) > max_size_bytes and not send_as_doc:
+            with Image.open(out_path) as img:
+                rgb_img = _to_srgb_rgb(img)
+                q = 72
+                while os.path.getsize(out_path) > max_size_bytes and q >= 35:
+                    rgb_img.save(out_path, 'JPEG', quality=q, progressive=False, optimize=True)
+                    q -= 12
+            if os.path.getsize(out_path) > max_size_bytes:
                 send_as_doc = True
     except Exception:
         send_as_doc = True
 
-    return final_path, send_as_doc
+    return out_path, send_as_doc
 
 def compress_video_like_telegram(input_path, output_path):
     cmd = [
@@ -430,13 +468,12 @@ def send_single_item(item, caption, chat_id, token):
         if res.get('ok'):
             return True, None
         err = res.get('description', '')
-        # Якщо Telegram не може обробити фото як фото — пробуємо надіслати як документ
         if not is_video and "IMAGE_PROCESS_FAILED" in err:
             ok_doc, doc_err = send_single_document(
                 item['local_path'], item['original_name'], caption, chat_id, token, item['mime']
             )
             if ok_doc:
-                print(f"   📎 Надіслано як документ (обхід IMAGE_PROCESS_FAILED): {item['original_name']}")
+                print(f"   📎 Надіслано як документ: {item['original_name']}", flush=True)
                 return True, None
             return False, f"{err} | doc: {doc_err}"
         return False, err
@@ -446,7 +483,7 @@ def send_single_item(item, caption, chat_id, token):
 def send_media_group(media_batch, caption, chat_id):
     token = os.environ.get('TELEGRAM_BOT_TOKEN')
     if not token or not chat_id:
-        print("❌ ПОМИЛКА: Відсутній TELEGRAM_BOT_TOKEN або CHAT_ID!")
+        print("❌ ПОМИЛКА: Відсутній TELEGRAM_BOT_TOKEN або CHAT_ID!", flush=True)
         return []
         
     url = f"https://api.telegram.org/bot{token}/sendMediaGroup"
@@ -473,7 +510,7 @@ def send_media_group(media_batch, caption, chat_id):
             return media_batch
             
         err_desc = res.get('description', '')
-        print(f"   ⚠️ Помилка альбому ({err_desc}). Пробуємо відправити елементи по одному...")
+        print(f"   ⚠️ Помилка альбому ({err_desc}). Пробуємо відправити елементи по одному...", flush=True)
         
         sent_ok = []
         for idx_s, it in enumerate(media_batch):
@@ -490,12 +527,12 @@ def send_media_group(media_batch, caption, chat_id):
                             dims = f", {im.size[0]}x{im.size[1]}"
                     except Exception:
                         pass
-                print(f"   ❌ Не вдалося надіслати {it['original_name']} ({it['mime']}{dims}, {sz:.2f} MB): {single_err}")
+                print(f"   ❌ Не вдалося надіслати {it['original_name']} ({it['mime']}{dims}, {sz:.2f} MB): {single_err}", flush=True)
             time.sleep(0.5)
             
         return sent_ok
     except Exception as e:
-        print(f"❌ Мережева помилка відправки в Telegram: {e}")
+        print(f"❌ Мережева помилка відправки в Telegram: {e}", flush=True)
         for f in files.values(): f.close()
         return []
 
@@ -514,11 +551,11 @@ def send_document(local_path, caption, chat_id):
                 timeout=300
             ).json()
         if not res.get('ok'):
-            print(f"❌ Помилка Telegram API (sendDocument): {res.get('description')}")
+            print(f"❌ Помилка Telegram API (sendDocument): {res.get('description')}", flush=True)
             return False
         return True
     except Exception as e:
-        print(f"❌ Мережева помилка відправки документа: {e}")
+        print(f"❌ Мережева помилка відправки документа: {e}", flush=True)
         return False
 
 def move_to_gdrive_trash(service, file_id, file_name, current_folder_id):
@@ -534,7 +571,7 @@ def move_to_gdrive_trash(service, file_id, file_name, current_folder_id):
             return True
         except Exception:
             time.sleep(2)
-    print(f"   ⚠️ Не вдалося перемістити в кошик: {file_name}")
+    print(f"   ⚠️ Не вдалося перемістити в кошик: {file_name}", flush=True)
     return False
 
 def clean_local_files(files_list):
@@ -555,14 +592,14 @@ def main():
     if mode == 'exchange':
         FOLDER_ID = '1U6QKj7RkEI17gw3V0nMb2RsK6gyDf5no'
         CHAT_ID = '-1003606633217'
-        print("🌟 РЕЖИМ: ФОТООБМІННИК")
+        print("🌟 РЕЖИМ: ФОТООБМІННИК", flush=True)
     else:
         FOLDER_ID = '1MFTlnTVwOuPysxtdS-FzQSZAhFnbzTwz'
         CHAT_ID = os.environ.get('TELEGRAM_CHAT_ID')
-        print("👪 РЕЖИМ: СІМЕЙНИЙ АРХІВ")
+        print("👪 РЕЖИМ: СІМЕЙНИЙ АРХІВ", flush=True)
 
     if not CHAT_ID:
-        print("❌ ПОМИЛКА: Не вказано ID цільового чату!")
+        print("❌ ПОМИЛКА: Не вказано ID цільового чату!", flush=True)
         sys.exit(1)
         
     service = get_gdrive_service()
@@ -575,17 +612,17 @@ def main():
             pageSize=50
         ).execute()
     except Exception as e:
-        print(f"❌ ПОМИЛКА Google Диску: {e}")
+        print(f"❌ ПОМИЛКА Google Диску: {e}", flush=True)
         sys.exit(1)
     
     gdrive_files = [f for f in results.get('files', []) if f['id'] != TRASH_FOLDER_ID]
     total_files = len(gdrive_files)
     
     if not total_files:
-        print("ℹ️ Папка порожня.")
+        print("ℹ️ Папка порожня.", flush=True)
         return
 
-    print(f"🚀 Знайдено файлів: {total_files}\n")
+    print(f"🚀 Знайдено файлів: {total_files}\n", flush=True)
     processed_items = []
     local_files_to_clean = []
     os.makedirs('downloaded', exist_ok=True)
@@ -595,14 +632,14 @@ def main():
         lower_name = f['name'].lower()
         
         if not (mime_type.startswith(('image/', 'video/')) or lower_name.endswith(VALID_EXTENSIONS)):
-            print(f"💥 Непідтримуваний файл [{idx}/{total_files}]: {f['name']} ({mime_type})")
+            print(f"💥 Непідтримуваний файл [{idx}/{total_files}]: {f['name']} ({mime_type})", flush=True)
             clean_local_files(local_files_to_clean)
             sys.exit(1)
                     
         local_path = os.path.join('downloaded', f['name'])
         
         if not download_file_with_retry(service, f['id'], local_path, f['name']):
-            print(f"💥 АВАРІЙНЕ ЗАВЕРШЕННЯ на файлі [{idx}/{total_files}]: {f['name']}")
+            print(f"💥 АВАРІЙНЕ ЗАВЕРШЕННЯ на файлі [{idx}/{total_files}]: {f['name']}", flush=True)
             clean_local_files(local_files_to_clean)
             sys.exit(1)
 
@@ -616,7 +653,7 @@ def main():
         if not group_loc:
             group_loc = "Невідоме місце"
 
-        print(f"📥 [{idx}/{total_files}] {f['name']} — 📅 {file_date} — 📍 {log_loc}")
+        print(f"📥 [{idx}/{total_files}] {f['name']} — 📅 {file_date} — 📍 {log_loc}", flush=True)
 
         if mime_type == 'image/gif' or lower_name.endswith('.gif'):
             mp4_path = os.path.join('downloaded', f['name'].rsplit('.', 1)[0] + '_gif.mp4')
@@ -677,7 +714,7 @@ def main():
         items = groups[first_key]
         date, group_loc = first_key
         
-        print(f"\n💎 Публікуємо групу: 📅 {date} | 📍 {group_loc} (файлів: {len(items)})")
+        print(f"\n💎 Публікуємо групу: 📅 {date} | 📍 {group_loc} (файлів: {len(items)})", flush=True)
         
         sample_display_loc = items[0]['display_location']
         base_caption = f"📅 {date}"
@@ -711,7 +748,7 @@ def main():
                 if len(sub_batches) > 1:
                     caption += f" (Частина {s_idx + 1}/{len(sub_batches)})"
                     
-                print(f"📡 Відправка альбому {s_idx + 1}/{len(sub_batches)} ({len(sb)} медіа)...")
+                print(f"📡 Відправка альбому {s_idx + 1}/{len(sub_batches)} ({len(sb)} медіа)...", flush=True)
                 sent_ok = send_media_group(sb, caption, CHAT_ID)
                 sent_ids_in_batch = {x['id'] for x in sent_ok}
                 
@@ -722,7 +759,7 @@ def main():
                             moved_count += 1
                         success_ids.add(uploaded_item['id'])
                 if moved_count:
-                    print(f"📦 Успішно надіслано та переміщено в кошик: {moved_count} файл(ів)")
+                    print(f"📦 Успішно надіслано та переміщено в кошик: {moved_count} файл(ів)", flush=True)
                     
                 for it in sb:
                     if it['id'] not in sent_ids_in_batch and it['id'] not in success_ids:
@@ -730,7 +767,7 @@ def main():
 
         for doc_item in doc_items:
             caption = f"{base_caption}\n📄 <code>{doc_item['original_name']}</code>"
-            print(f"📡 Відправка панорами/файлу: {doc_item['original_name']}...")
+            print(f"📡 Відправка панорами/файлу: {doc_item['original_name']}...", flush=True)
             if send_document(doc_item['local_path'], caption, CHAT_ID):
                 if doc_item['id'] not in success_ids:
                     move_to_gdrive_trash(service, doc_item['id'], doc_item['original_name'], FOLDER_ID)
@@ -739,12 +776,12 @@ def main():
                 failed_items.append(doc_item)
 
         if failed_items:
-            print(f"💥 АВАРІЙНЕ ЗАВЕРШЕННЯ: не вдалося надіслати {len(failed_items)} файл(ів).")
+            print(f"💥 АВАРІЙНЕ ЗАВЕРШЕННЯ: не вдалося надіслати {len(failed_items)} файл(ів).", flush=True)
             clean_local_files(local_files_to_clean)
             sys.exit(1)
 
     clean_local_files(local_files_to_clean)
-    print("🏁 Синхронізацію завершено.")
+    print("🏁 Синхронізацію завершено.", flush=True)
     sys.exit(0)
 
 if __name__ == '__main__':
