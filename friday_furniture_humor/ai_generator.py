@@ -93,6 +93,8 @@ def get_active_rules_ordered():
         active_rules.append("Квітень")
     elif month == 6:
         active_rules.append("Червень")
+    elif month == 8:
+        active_rules.append("Серпень")
     elif month == 9:
         active_rules.append("Вересень")
 
