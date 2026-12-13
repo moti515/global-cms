@@ -1,13 +1,12 @@
-import json
 import os
 import sys
 from datetime import datetime
 from zoneinfo import ZoneInfo
-import requests
 
 from auth_tiktok import get_gdrive_service
 from config_tiktok import FOLDER_INPUT_ID, FOLDER_TRASH_ID
 from drive_manager_tiktok import count_total_files
+from tiktok_uploader import check_creator_can_post_publicly, find_tiktok_account_id
 
 
 def set_github_output(key, value):
@@ -73,103 +72,16 @@ def check_gdrive_has_files(service):
         return False
 
 
-def get_valid_tiktok_token():
-    """3. Оновлює та повертає валідний access_token TikTok."""
-    token_path = "tiktok_tokens.json"
-    if not os.path.exists(token_path):
-        print("❌ PRE-FLIGHT ERROR: Файл tiktok_tokens.json відсутній!")
-        return None
-
-    client_key = os.environ.get("CLIENT_KEY_TIKTOK")
-    client_secret = os.environ.get("CLIENT_SECRET_TIKTOK")
-
-    if not client_key or not client_secret:
-        print("❌ PRE-FLIGHT ERROR: Відсутні keys у Secrets!")
-        return None
-
-    try:
-        with open(token_path, "r", encoding="utf-8") as f:
-            tokens = json.load(f)
-
-        refresh_token = tokens.get("refresh_token")
-        if not refresh_token:
-            print("❌ PRE-FLIGHT ERROR: refresh_token відсутній у токенах!")
-            return None
-
-        url = "https://open.tiktokapis.com/v2/oauth/token/"
-        headers = {"Content-Type": "application/x-www-form-urlencoded"}
-        data = {
-            "client_key": client_key,
-            "client_secret": client_secret,
-            "grant_type": "refresh_token",
-            "refresh_token": refresh_token,
-        }
-
-        response = requests.post(url, headers=headers, data=data, timeout=10)
-        res_data = response.json()
-
-        if response.status_code == 200 and "access_token" in res_data:
-            tokens["access_token"] = res_data["access_token"]
-            if "refresh_token" in res_data:
-                tokens["refresh_token"] = res_data["refresh_token"]
-            with open(token_path, "w", encoding="utf-8") as f:
-                json.dump(tokens, f, indent=4)
-            print("✅ PRE-FLIGHT: Авторизація TikTok успішна!")
-            return res_data["access_token"]
-        else:
-            print(f"❌ PRE-FLIGHT ERROR: Помилка токена TikTok: {res_data}")
-            return None
-    except Exception as e:
-        print(f"❌ PRE-FLIGHT ERROR: Виняток під час оновлення токена: {e}")
-        return None
-
-
-def test_tiktok_account_privacy_mode(access_token):
-    """4. Перевіряє, чи акаунт TikTok знаходиться в ПРИВАТНОМУ режимі."""
-    url = "https://open.tiktokapis.com/v2/post/publish/video/init/"
-    headers = {
-        "Authorization": f"Bearer {access_token}",
-        "Content-Type": "application/json; charset=UTF-8",
-    }
-
-    dummy_payload = {
-        "post_info": {
-            "title": "#preflight_test",
-            "privacy_level": "SELF_ONLY",
-            "disable_duet": True,
-            "disable_comment": True,
-            "disable_stitch": True,
-        },
-        "source_info": {
-            "source": "FILE_UPLOAD",
-            "video_size": 1048576,
-            "chunk_size": 1048576,
-            "total_chunk_count": 1,
-        },
-    }
-
-    try:
-        response = requests.post(url, headers=headers, json=dummy_payload, timeout=10)
-        res_data = response.json()
-
-        error_info = res_data.get("error", {})
-        error_code = error_info.get("code")
-
-        if error_code == "unaudited_client_can_only_post_to_private_accounts":
-            print("⚠️ PRE-FLIGHT CANCELLED: Акаунт TikTok зараз у ПУБЛІЧНОМУ режимі!")
-            print("👉 Переключіть акаунт у приватний режим у додатку TikTok.")
-            return False
-
-        if response.status_code == 200 and error_code == "ok":
-            print("✅ PRE-FLIGHT: Акаунт TikTok у приватній формі! Публікація дозволена.")
-            return True
-
-        print(f"❌ PRE-FLIGHT ERROR: TikTok відхилив тестовий запит (Код: {error_code}): {error_info.get('message')}")
+def check_zernio():
+    """3. Перевіряє Zernio: ключ, підключений TikTok і публічний режим."""
+    api_key = os.environ.get("ZERNIO_API_KEY", "").strip()
+    if not api_key:
+        print("❌ PRE-FLIGHT ERROR: ZERNIO_API_KEY відсутній у Secrets!")
         return False
-
-    except Exception as e:
-        print(f"❌ PRE-FLIGHT ERROR: Помилка під час тестового запиту TikTok: {e}")
+    account_id = find_tiktok_account_id(api_key)
+    if not account_id:
         return False
+    return check_creator_can_post_publicly(api_key, account_id)
 
 
 def main():
@@ -194,16 +106,10 @@ def main():
         set_github_output("should_run", "false")
         sys.exit(0)  # Штатний пропуск (зелена галочка в GitHub)
 
-    # 3. Перевірка та оновлення токенів TikTok
-    access_token = get_valid_tiktok_token()
-    if not access_token:
+    # 3. Zernio: ключ + TikTok підключено + PUBLIC_TO_EVERYONE дозволено
+    if not check_zernio():
         set_github_output("should_run", "false")
-        sys.exit(1)  # Помилка авторизації (червоний хрестик)
-
-    # 4. Перевірка режиму акаунту (Public / Private)
-    if not test_tiktok_account_privacy_mode(access_token):
-        set_github_output("should_run", "false")
-        sys.exit(1)  # Помилка налаштування акаунту (червоний хрестик)
+        sys.exit(1)  # Помилка налаштування Zernio/TikTok (червоний хрестик)
 
     # Все пройшло успішно -> дозволяємо запуск наступних важких кроків
     set_github_output("should_run", "true")
