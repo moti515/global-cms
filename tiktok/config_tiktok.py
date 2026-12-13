@@ -7,10 +7,6 @@ if not hasattr(Image, 'ANTIALIAS'):
         Image.Resampling = Image
     Image.ANTIALIAS = Image.Resampling.LANCZOS
 
-CLIENT_KEY = os.environ.get('CLIENT_KEY_TIKTOK')
-CLIENT_SECRET = os.environ.get('CLIENT_SECRET_TIKTOK')
-TOKENS_FILE = 'tiktok_tokens.json'
-
 FOLDER_INPUT_ID = '19wPAbTuyGGqMI4twWXfU5gfs-vk2Ru_G'
 FOLDER_TRASH_ID = '1L3veD90e7Fr1acwlK7PmhSs_JrofyT6N'
 
