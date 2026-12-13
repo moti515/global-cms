@@ -11,6 +11,11 @@ on:
         options:
           - manual
           - cron
+      dry_run:
+        description: 'Тільки перевірка через Zernio (dryRun), без публікації'
+        required: false
+        default: false
+        type: boolean
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: 'true'
@@ -21,7 +26,7 @@ jobs:
     runs-on: ubuntu-latest
     
     permissions:
-      contents: write
+      contents: read
 
     steps:
     - name: Checkout repository
@@ -44,8 +49,7 @@ jobs:
       id: preflight
       env:
         GDRIVE_SERVICE_ACCOUNT_KEY: ${{ secrets.GDRIVE_SERVICE_ACCOUNT_KEY }}
-        CLIENT_KEY_TIKTOK: ${{ secrets.CLIENT_KEY_TIKTOK }}
-        CLIENT_SECRET_TIKTOK: ${{ secrets.CLIENT_SECRET_TIKTOK }}
+        ZERNIO_API_KEY: ${{ secrets.ZERNIO_API_KEY }}
         MUSIC_FOLDER_ID: ${{ secrets.MUSIC_FOLDER_ID }}
         RUN_MODE: ${{ github.event.inputs.run_mode }}
       run: |
@@ -74,21 +78,11 @@ jobs:
       if: steps.preflight.outputs.should_run == 'true'
       env:
         GDRIVE_SERVICE_ACCOUNT_KEY: ${{ secrets.GDRIVE_SERVICE_ACCOUNT_KEY }}
-        CLIENT_KEY_TIKTOK: ${{ secrets.CLIENT_KEY_TIKTOK }}
-        CLIENT_SECRET_TIKTOK: ${{ secrets.CLIENT_SECRET_TIKTOK }}
+        ZERNIO_API_KEY: ${{ secrets.ZERNIO_API_KEY }}
         GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         MUSIC_FOLDER_ID: ${{ secrets.MUSIC_FOLDER_ID }}
         RUN_MODE: ${{ github.event.inputs.run_mode }}
+        ZERNIO_DRY_RUN: ${{ github.event.inputs.dry_run }}
       run: |
         cd tiktok
         python main_tiktok.py
-
-    # КРОК 6: Збереження оновлених токенів (виконується тільки якщо робота запускалася)
-    - name: Commit and push updated TikTok tokens
-      if: steps.preflight.outputs.should_run == 'true' && always()
-      run: |
-        git config --global user.name "github-actions[bot]"
-        git config --global user.email "github-actions[bot]@users.noreply.github.com"
-        git add tiktok/tiktok_tokens.json
-        git commit -m "chore: auto-update tiktok tokens [skip ci]" || echo "No changes to commit"
-        git push
