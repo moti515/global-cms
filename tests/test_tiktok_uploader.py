@@ -97,11 +97,7 @@ def fake_get_private(url, **kw):
 
 up.requests.get = fake_get_private
 CALLS.clear()
-try:
-    up.upload_to_tiktok(video, "тест")
-    raise AssertionError("dry-run must exit 0")
-except SystemExit as e:
-    assert e.code == 0
+assert up.upload_to_tiktok(video, "тест") is False
 assert not [c for c in CALLS if c[0] in ("POST", "PUT")]
 
 print("ALL TESTS PASSED")
