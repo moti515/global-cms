@@ -239,7 +239,8 @@ def upload_to_tiktok(video_path, description):
     if dry_run:
         if response.status_code == 200 and response.json().get("canPublish"):
             print("✅ Zernio DRY-RUN: canPublish=true, нічого не опубліковано. "
-                  "Повертаємо False навмисно, щоб джерело не пішло в кошик.")
+                  "Завершуємо успішно, джерело не йде в кошик.")
+            raise SystemExit(0)
         else:
             _fail("DRY-RUN не пройшов", response)
         return False

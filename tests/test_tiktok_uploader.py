@@ -80,7 +80,11 @@ assert again[2]["headers"]["Idempotency-Key"] == post_call[2]["headers"]["Idempo
 # 3. Dry run publishes nothing and returns False (source stays put)
 os.environ["ZERNIO_DRY_RUN"] = "1"
 CALLS.clear()
-assert up.upload_to_tiktok(video, "тест") is False
+try:
+    up.upload_to_tiktok(video, "тест")
+    raise AssertionError("dry-run must exit 0")
+except SystemExit as e:
+    assert e.code == 0
 assert [c for c in CALLS if c[1].endswith("/posts")][0][2]["json"]["dryRun"] is True
 del os.environ["ZERNIO_DRY_RUN"]
 
@@ -93,7 +97,11 @@ def fake_get_private(url, **kw):
 
 up.requests.get = fake_get_private
 CALLS.clear()
-assert up.upload_to_tiktok(video, "тест") is False
+try:
+    up.upload_to_tiktok(video, "тест")
+    raise AssertionError("dry-run must exit 0")
+except SystemExit as e:
+    assert e.code == 0
 assert not [c for c in CALLS if c[0] in ("POST", "PUT")]
 
 print("ALL TESTS PASSED")
