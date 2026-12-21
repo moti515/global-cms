@@ -13,6 +13,10 @@ on:
           - ig_post
           - ig_story
 
+concurrency:
+  group: publish-furniture-content
+  cancel-in-progress: false
+
 jobs:
   publish:
     runs-on: ubuntu-latest
@@ -23,12 +27,14 @@ jobs:
 
     steps:
     - name: Перевірка коду репозиторію
-      uses: actions/checkout@v4
+      uses: actions/checkout@v7
 
     - name: Налаштування Python
-      uses: actions/setup-python@v5
+      uses: actions/setup-python@v7
       with:
         python-version: '3.12'
+        cache: pip
+        cache-dependency-path: mebli_insta_facebook_post/requirements.txt
 
     - name: Встановлення системних залежностей (FFmpeg та шрифти)
       run: |
@@ -38,7 +44,7 @@ jobs:
     - name: Встановлення бібліотек Python
       run: |
         python -m pip install --upgrade pip
-        pip install google-genai requests google-auth google-auth-oauthlib google-auth-httplib2 google-api-python-client pillow pillow-heif pytz pyyaml pilmoji
+        pip install -r mebli_insta_facebook_post/requirements.txt
 
     # --- КРОК 1: ЗАПУСК ЗВИЧАЙНИХ ПОСТІВ ---
     - name: Запуск публікатора постів (FB / IG Post)
@@ -53,6 +59,13 @@ jobs:
         IG_USER_ID: ${{ secrets.MEBLI_IG_USER_ID }}
         FB_PAGE_ID: ${{ secrets.MEBLI_FB_PAGE_ID }}
         META_ACCESS_TOKEN: ${{ secrets.MEBLI_META_ACCESS_TOKEN }}
+        GITHUB_TOKEN: ${{ github.token }}
+        GITHUB_REPOSITORY: ${{ github.repository }}
+        GITHUB_RUN_ID: ${{ github.run_id }}
+        GITHUB_STAGING_BRANCH: "tmp-story-assets"
+        CLOUDINARY_CLOUD_NAME: ${{ secrets.CLOUDINARY_CLOUD_NAME }}
+        CLOUDINARY_API_KEY: ${{ secrets.CLOUDINARY_API_KEY }}
+        CLOUDINARY_API_SECRET: ${{ secrets.CLOUDINARY_API_SECRET }}
       run: |
         echo "📋 [Система] Режим: [${{ github.event.inputs.forced_mode }}]"
         python publish_meta_post.py ${{ github.event.inputs.forced_mode }} "Меблі"
@@ -77,3 +90,11 @@ jobs:
         GITHUB_STAGING_BRANCH: "tmp-story-assets"
       run: |
         python publish_content_mebli_storys.py ${{ github.event.inputs.forced_mode }} "Меблі"
+
+    - name: Підсумок запуску
+      if: always()
+      run: |
+        echo "### Publish Furniture Content" >> "$GITHUB_STEP_SUMMARY"
+        echo "- Режим: ${{ github.event.inputs.forced_mode }}" >> "$GITHUB_STEP_SUMMARY"
+        echo "- Статус job: ${{ job.status }}" >> "$GITHUB_STEP_SUMMARY"
+        echo "- Деталі групи/моделі/хостингу/ID поста: рядок RESULT у лозі кроку публікатора." >> "$GITHUB_STEP_SUMMARY"
