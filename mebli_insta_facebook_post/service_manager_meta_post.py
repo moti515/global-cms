@@ -115,9 +115,17 @@ def _media_kind(local_file_path: str):
     return filename, is_video, ("video/mp4" if is_video else "image/jpeg")
 
 
-def verify_public_url(url: str, expected_size: int, mime_type: str, attempts: int = 5) -> bool:
-    """Перевіряє, що URL віддає саме байти медіа: 200 + Content-Type + розмір."""
+def verify_public_url(url: str, expected_size: int, mime_type: str, attempts: int = 5,
+                      initial_delay: float = 2, max_delay: float = 2,
+                      max_wait_seconds: float | None = None) -> bool:
+    """Перевіряє, що URL віддає саме байти медіа: 200 + Content-Type + розмір.
+
+    За замовчуванням поведінка коротка (резервні хостинги): 5 спроб, пауза 2 c.
+    Для GitHub-staging викликач передає backoff із загальним бюджетом очікування,
+    бо raw CDN може ще не бачити щойно створений staging-коміт.
+    """
     expected_prefix = "video/" if mime_type.startswith("video/") else "image/"
+    waited = 0.0
     for attempt in range(1, attempts + 1):
         try:
             res = requests.head(url, allow_redirects=True, timeout=15)
@@ -139,7 +147,14 @@ def verify_public_url(url: str, expected_size: int, mime_type: str, attempts: in
         except Exception as e:
             print(f"⚠️ Перевірка URL ({attempt}/{attempts}) не вдалася: {e}")
         if attempt < attempts:
-            time.sleep(2)
+            delay = min(initial_delay * (2 ** (attempt - 1)), max_delay)
+            if max_wait_seconds is not None:
+                delay = min(delay, max_wait_seconds - waited)
+                if delay <= 0:
+                    break
+            print(f"⏳ Чекаємо {delay:g} c перед повторною перевіркою URL...")
+            time.sleep(delay)
+            waited += delay
     return False
 
 
@@ -186,7 +201,9 @@ def upload_github_staging_batch(local_paths: list) -> list:
             'content': base64.b64encode(content).decode('ascii'), 'encoding': 'base64'})
         tree_entries.append({'path': repo_path, 'mode': '100644', 'type': 'blob', 'sha': blob['sha']})
         items.append({
-            'url': f"https://raw.githubusercontent.com/{repo}/{branch}/{repo_path}",
+            # URL добудуємо після коміту за його SHA: адреса за назвою гілки може
+            # ще не поширитися по raw CDN або влучити в negative cache 404.
+            'repo_path': repo_path,
             'provider': 'github', 'cleanup_ref': f"github:{repo_path}",
             'local_path': local_path, 'is_video': is_video, 'mime_type': mime_type,
             'size': len(content),
@@ -202,7 +219,12 @@ def upload_github_staging_batch(local_paths: list) -> list:
         'tree': tree['sha'], 'parents': [base_commit_sha]})
     _github_api('PATCH', repo, f'git/refs/heads/{branch}', headers,
                 json={'sha': commit['sha'], 'force': False})
-    print(f"✅ GitHub-staging: {len(items)} файл(ів) одним комітом у гілку {branch}.")
+    for item in items:
+        item['url'] = (f"https://raw.githubusercontent.com/{repo}/"
+                       f"{commit['sha']}/{item.pop('repo_path')}")
+        item['staging_commit'] = commit['sha']
+    print(f"✅ GitHub-staging: {len(items)} файл(ів) одним комітом {commit['sha'][:7]} "
+          f"у гілку {branch}; raw URL будуємо за SHA коміту.")
     return items
 
 
@@ -339,7 +361,12 @@ def upload_media_for_instagram(local_paths: list) -> list:
     try:
         uploaded = upload_github_staging_batch(local_paths)
         for item in uploaded:
-            if not verify_public_url(item['url'], item['size'], item['mime_type']):
+            # Raw CDN може відставати від щойно створеного коміту: терплячий
+            # backoff 2→4→8→16→20... із сумарним очікуванням до ~90 c.
+            # Резерви нижче лишаються на короткій перевірці за замовчуванням.
+            if not verify_public_url(item['url'], item['size'], item['mime_type'],
+                                     attempts=8, initial_delay=2, max_delay=20,
+                                     max_wait_seconds=90):
                 cleanup_uploaded_media(uploaded)
                 raise RuntimeError(f"GitHub raw URL не віддає файл: {item['url']}")
         return uploaded

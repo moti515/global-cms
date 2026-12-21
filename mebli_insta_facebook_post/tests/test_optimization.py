@@ -1,4 +1,7 @@
+import contextlib
 import hashlib
+import io
+import json
 import os
 import sys
 import tempfile
@@ -325,6 +328,30 @@ class HostingTests(unittest.TestCase):
                 patch.object(service.requests, "get", return_value=bad):
             self.assertFalse(service.verify_public_url("https://x/a.jpg", size, "image/jpeg", attempts=1))
 
+    def test_verify_public_url_backoff_success_after_404_and_wait_cap(self):
+        size = self.photo.stat().st_size
+        not_found = FakeResponse(status_code=404, text="404: Not Found",
+                                 headers={"Content-Type": "text/plain", "Content-Length": "14"})
+        good = FakeResponse(headers={"Content-Type": "image/jpeg", "Content-Length": str(size)})
+        sleeps = []
+        with patch.object(service.requests, "head", side_effect=[not_found, not_found, good]), \
+                patch.object(service.time, "sleep", side_effect=sleeps.append):
+            self.assertTrue(service.verify_public_url(
+                "https://raw.githubusercontent.com/o/r/sha/.staging_posts/a.jpg",
+                size, "image/jpeg", attempts=8, initial_delay=2, max_delay=20,
+                max_wait_seconds=90))
+        self.assertEqual(sleeps, [2, 4])
+
+        sleeps.clear()
+        with patch.object(service.requests, "head", return_value=not_found), \
+                patch.object(service.time, "sleep", side_effect=sleeps.append):
+            self.assertFalse(service.verify_public_url(
+                "https://raw.githubusercontent.com/o/r/sha/.staging_posts/a.jpg",
+                size, "image/jpeg", attempts=8, initial_delay=2, max_delay=20,
+                max_wait_seconds=90))
+        self.assertLessEqual(sum(sleeps), 90)
+        self.assertEqual(sleeps, [2, 4, 8, 16, 20, 20, 20])
+
     def test_github_batch_one_commit_and_cleanup(self):
         calls = []
 
@@ -348,10 +375,31 @@ class HostingTests(unittest.TestCase):
             items = service.upload_github_staging_batch([str(self.photo), str(self.photo)])
             self.assertEqual(len(items), 2)
             self.assertTrue(all(x["provider"] == "github" for x in items))
+            # URL саме за SHA staging-коміту, не за назвою гілки tmp-story-assets:
+            # гілковий raw URL у тесті #2158 ще віддавав 404.
+            for item in items:
+                self.assertTrue(item["url"].startswith(
+                    "https://raw.githubusercontent.com/o/r/newcommit/.staging_posts/"))
+                self.assertNotIn("tmp-story-assets", item["url"])
+                self.assertEqual(item["staging_commit"], "newcommit")
+                self.assertTrue(item["cleanup_ref"].startswith("github:.staging_posts/"))
             service.cleanup_github_staging_batch([x["cleanup_ref"] for x in items])
         tree_calls = [c for c in calls if c[1] == "git/trees"]
         self.assertEqual(len(tree_calls), 2)  # upload + cleanup, по одному коміту
         self.assertTrue(all(e["sha"] is None for e in tree_calls[1][2]["tree"]))
+
+    def test_github_verify_is_patient_reserves_stay_short(self):
+        size = self.photo.stat().st_size
+        staged = [{"url": "https://raw.githubusercontent.com/o/r/sha/.staging_posts/a.jpg",
+                   "provider": "github", "cleanup_ref": "github:.staging_posts/a.jpg",
+                   "local_path": str(self.photo), "is_video": False,
+                   "mime_type": "image/jpeg", "size": size}]
+        with patch.object(service, "upload_github_staging_batch", return_value=staged), \
+                patch.object(service, "verify_public_url", return_value=True) as verify:
+            items = service.upload_media_for_instagram([str(self.photo)])
+        self.assertEqual(items[0]["provider"], "github")
+        self.assertEqual(verify.call_args.kwargs, {
+            "attempts": 8, "initial_delay": 2, "max_delay": 20, "max_wait_seconds": 90})
 
     def test_reserve_order_and_no_drive_fallback(self):
         order = []
@@ -382,6 +430,52 @@ class HostingTests(unittest.TestCase):
                 patch.object(service, "_upload_imgbb", return_value=None):
             with self.assertRaises(RuntimeError):
                 service.upload_media_for_instagram([str(self.photo)])
+
+
+class ResultStatusTests(unittest.TestCase):
+    """RESULT не має лишатися started/pending при падінні до/під час Meta."""
+
+    def run_main(self, upload_side_effect=None, publish_side_effect=None):
+        sheets = MagicMock()
+        sheets.spreadsheets.return_value.values.return_value.get.return_value.execute.return_value = {
+            "values": [["drive-id", "clip.mp4", "Various", "0", "", "0", "2026", "", ""]]}
+        config.IG_USER_ID = "ig-user"
+        stdout = io.StringIO()
+        with patch.object(publisher.sys, "argv", ["publish_meta_post.py", "ig_post", "Меблі"]), \
+                patch.object(service, "get_services", return_value=(object(), sheets)), \
+                patch.object(service, "read_current_language", return_value="UK"), \
+                patch.object(publisher, "prepare_media_items", return_value=(
+                    [{"local_path": "temp_mebli/clip.mp4", "is_video": True,
+                      "mime_type": "video/mp4", "source_name": "clip.mp4"}], [])), \
+                patch.object(media, "get_manufacturer_header", return_value="Заголовок. "), \
+                patch.object(service, "generate_multimodal_caption", return_value="Опис."), \
+                patch.object(service, "upload_media_for_instagram",
+                             side_effect=upload_side_effect), \
+                patch.object(publisher, "publish_to_instagram",
+                             side_effect=publish_side_effect), \
+                patch.object(service, "cleanup_uploaded_media"), \
+                contextlib.redirect_stdout(stdout):
+            with self.assertRaises(SystemExit):
+                publisher.main()
+        result_line = [line for line in stdout.getvalue().splitlines()
+                       if line.startswith("RESULT ")][-1]
+        return json.loads(result_line[len("RESULT "):])
+
+    def test_hosting_error_result_status_and_provider(self):
+        result = self.run_main(upload_side_effect=RuntimeError("всі хостинги впали"))
+        self.assertEqual(result["status"], "hosting-error")
+        self.assertEqual(result["provider"], "none")
+        self.assertIsNone(result["post_id"])
+
+    def test_meta_sys_exit_result_status_keeps_provider(self):
+        staged = [{"url": "https://raw.githubusercontent.com/o/r/sha/.staging_posts/a.mp4",
+                   "provider": "github", "cleanup_ref": "github:.staging_posts/a.mp4",
+                   "local_path": "temp_mebli/clip.mp4", "is_video": True,
+                   "mime_type": "video/mp4", "size": 10}]
+        result = self.run_main(upload_side_effect=lambda paths: staged,
+                               publish_side_effect=SystemExit(1))
+        self.assertEqual(result["status"], "meta-error")
+        self.assertEqual(result["provider"], "github")
 
 
 class GeminiTests(unittest.TestCase):

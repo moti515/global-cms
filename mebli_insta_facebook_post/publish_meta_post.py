@@ -487,55 +487,74 @@ def main():
     )
     print(f"🌐 Поточна мова: {lang_value} (Індекс: {lang_idx}, Прапор: {lang_flag}). Наступна: {next_lang_value}")
 
+    media_stats = new_media_stats()
+    result_summary = {
+        "mode": mode, "group": category_name, "date": target_date,
+        "lang": lang_value, "files": len(selected_group_items),
+        # Поки медіа нікуди не завантажено, чесний provider — none, не pending.
+        "provider": "facebook-direct" if mode == "fb_post" else "none",
+        "gemini_model": None, "post_id": None, "status": "started",
+        "media_cache": media_stats,
+    }
+
+    def fail_before_publish(status: str, message: str):
+        """Гучне падіння до публікації з чесним RESULT, а не status=started."""
+        result_summary["status"] = status
+        result_summary["provider"] = "none"
+        print(message)
+        print("RESULT " + json.dumps(result_summary, ensure_ascii=False, sort_keys=True))
+        sys.exit(1)
+
     # Валідація розширень
     for item in selected_group_items:
         f_name = item["data"][1]
         if not f_name.lower().endswith(config.VALID_MEDIA_EXTENSIONS):
-            print(f"❌ КРИТИЧНА ПОМИЛКА: Файл '{f_name}' має непідтримуваний формат!")
-            sys.exit(1)
+            fail_before_publish(
+                "validation-error",
+                f"❌ КРИТИЧНА ПОМИЛКА: Файл '{f_name}' має непідтримуваний формат!")
 
     # Facebook не вміє один feed-пост зі змішаними фото+відео через attached_media.
     # Така група має впасти гучно до будь-якої публікації, а не втратити файли мовчки.
     group_is_video = [item["data"][1].lower().endswith(('.mp4', '.mov', '.avi'))
                       for item in selected_group_items]
     if mode == "fb_post" and any(group_is_video) and not all(group_is_video):
-        print("❌ КРИТИЧНА ПОМИЛКА: змішана група фото+відео для Facebook. "
-              "Групу не пропускаємо; потрібен ручний розбір реєстру/групи.")
-        sys.exit(1)
+        fail_before_publish(
+            "validation-error",
+            "❌ КРИТИЧНА ПОМИЛКА: змішана група фото+відео для Facebook. "
+            "Групу не пропускаємо; потрібен ручний розбір реєстру/групи.")
     if mode == "fb_post" and sum(group_is_video) > 1:
-        print("❌ КРИТИЧНА ПОМИЛКА: у Facebook-групі більше одного відео. "
-              "Групу не пропускаємо; потрібен ручний розбір реєстру/групи.")
-        sys.exit(1)
+        fail_before_publish(
+            "validation-error",
+            "❌ КРИТИЧНА ПОМИЛКА: у Facebook-групі більше одного відео. "
+            "Групу не пропускаємо; потрібен ручний розбір реєстру/групи.")
     if mode == "fb_post" and not config.FB_PAGE_ID:
-        print("❌ Відсутній FB_PAGE_ID!")
-        sys.exit(1)
+        fail_before_publish("config-error", "❌ Відсутній FB_PAGE_ID!")
     if mode == "ig_post" and not config.IG_USER_ID:
-        print("❌ Відсутній IG_USER_ID!")
-        sys.exit(1)
+        fail_before_publish("config-error", "❌ Відсутній IG_USER_ID!")
 
     os.makedirs('temp_mebli', exist_ok=True)
     local_files, media_items, uploaded_media, ai_analysis_images = [], [], [], []
-    media_stats = new_media_stats()
-    result_summary = {
-        "mode": mode, "group": category_name, "date": target_date,
-        "lang": lang_value, "files": len(selected_group_items),
-        "provider": "facebook-direct" if mode == "fb_post" else "pending",
-        "gemini_model": None, "post_id": None, "status": "started",
-        "media_cache": media_stats,
-    }
     try:
         try:
             media_items, ai_analysis_images = prepare_media_items(
                 selected_group_items, drive, local_files, media_stats)
         except Exception as e:
+            result_summary["status"] = "media-preparation-error"
+            result_summary["provider"] = "none"
             print(f"❌ {e}")
             sys.exit(1)
 
         # Опис генеруємо до тимчасового хостингу, щоб TTL URL не згорав.
-        header_text = media_processor.get_manufacturer_header(
-            category_name, target_date, lang_idx, mode, target_loc)
-        ai_text = service_manager.generate_multimodal_caption(
-            ai_analysis_images, category_name, target_date, lang_idx)
+        try:
+            header_text = media_processor.get_manufacturer_header(
+                category_name, target_date, lang_idx, mode, target_loc)
+            ai_text = service_manager.generate_multimodal_caption(
+                ai_analysis_images, category_name, target_date, lang_idx)
+        except Exception as e:
+            result_summary["status"] = "caption-error"
+            result_summary["provider"] = "none"
+            print(f"❌ КРИТИЧНА ПОМИЛКА генерації опису: {e}")
+            sys.exit(1)
         result_summary["gemini_model"] = (
             service_manager.LAST_CAPTION_MODEL or service_manager.LAST_CAPTION_PROVIDER)
         full_caption = f"{lang_flag} {header_text}{ai_text}"
@@ -547,6 +566,10 @@ def main():
                 uploaded_media = service_manager.upload_media_for_instagram(
                     [x["local_path"] for x in media_items])
             except Exception as e:
+                # До Meta не дійшли: RESULT має прямо казати hosting-error/none,
+                # а не лишатися started/pending, як у тесті #2158.
+                result_summary["status"] = "hosting-error"
+                result_summary["provider"] = "none"
                 print(f"❌ КРИТИЧНА ПОМИЛКА тимчасового хостингу Instagram: {e}")
                 sys.exit(1)
             result_summary["provider"] = ",".join(
@@ -572,6 +595,18 @@ def main():
             result_summary["status"] = "meta-error"
             print(f"❌ КРИТИЧНА ПОМИЛКА Meta API: {res}")
             sys.exit(1)
+    except SystemExit:
+        # publish_to_facebook/publish_to_instagram теж падають sys.exit(1)
+        # (фото не завантажилося, контейнер не готовий). Якщо статус ще не
+        # виставлений конкретним етапом, це помилка Meta, а не started.
+        if result_summary["status"] == "started":
+            result_summary["status"] = "meta-error"
+        raise
+    except Exception as e:
+        if result_summary["status"] == "started":
+            result_summary["status"] = "meta-error"
+        print(f"❌ КРИТИЧНА ПОМИЛКА публікації: {e}")
+        sys.exit(1)
     finally:
         if uploaded_media:
             service_manager.cleanup_uploaded_media(uploaded_media)
