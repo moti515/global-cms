@@ -40,8 +40,26 @@ CLOUDINARY_CLOUD_NAME = os.environ.get("CLOUDINARY_CLOUD_NAME")
 CLOUDINARY_API_KEY = os.environ.get("CLOUDINARY_API_KEY")
 CLOUDINARY_API_SECRET = os.environ.get("CLOUDINARY_API_SECRET")
 
-# Gemini: явний порядок від найлегших моделей до вищих. Застарілі 2.5 тут свідомо
-# відсутні; фактичну доступність код додатково звіряє з models.list() акаунта.
+# Processed-media cache між запусками GitHub Actions. Workflow відновлює й
+# зберігає цей каталог через actions/cache; у ньому лише готове медіа для
+# публікації та кадр відео, без секретів. Версію піднімати при зміні правил
+# обробки, щоб старі результати не використовувалися повторно.
+MEDIA_PROCESSOR_VERSION = "mebli-media-v2"
+PROCESSED_MEDIA_CACHE_DIR = os.environ.get(
+    "PROCESSED_MEDIA_CACHE_DIR",
+    os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                 ".cache", "mebli-processed-media"),
+)
+PROCESSED_MEDIA_CACHE_MAX_BYTES = int(os.environ.get(
+    "PROCESSED_MEDIA_CACHE_MAX_BYTES", str(1024 * 1024 * 1024)))
+PROCESSED_MEDIA_CACHE_MAX_ENTRIES = int(os.environ.get(
+    "PROCESSED_MEDIA_CACHE_MAX_ENTRIES", "200"))
+PROCESSED_MEDIA_CACHE_MAX_AGE_DAYS = int(os.environ.get(
+    "PROCESSED_MEDIA_CACHE_MAX_AGE_DAYS", "30"))
+
+# Gemini: основний список моделей щоразу будується динамічно з models.list()
+# акаунта, щоб нові назви підхоплювалися без правки коду. Цей явний список —
+# лише fallback, якщо опитування впало або не дало жодної придатної моделі.
 GEMINI_MODELS = [
     "gemini-3.1-flash-lite",
     "gemini-3.5-flash-lite",
@@ -49,6 +67,8 @@ GEMINI_MODELS = [
     "gemini-3.7-flash",
     "gemini-3.8-flash",
 ]
+GEMINI_FALLBACK_MODELS = GEMINI_MODELS
+GEMINI_MAX_MODEL_ATTEMPTS = 6
 GEMINI_REQUEST_TIMEOUT_MS = 25_000
 GEMINI_TOTAL_BUDGET_SECONDS = 90
 

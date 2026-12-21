@@ -1,3 +1,4 @@
+import hashlib
 import os
 import sys
 import tempfile
@@ -47,6 +48,7 @@ sys.modules["pillow_heif"].register_heif_opener = lambda: None
 from PIL import Image  # noqa: E402
 
 import config_meta_post as config  # noqa: E402
+import media_cache_meta_post as media_cache  # noqa: E402
 import media_processor_meta_post as media  # noqa: E402
 import publish_meta_post as publisher  # noqa: E402
 import service_manager_meta_post as service  # noqa: E402
@@ -127,6 +129,184 @@ class MediaTests(unittest.TestCase):
                              return_value=pytypes.SimpleNamespace(returncode=1, stderr="bad")):
             with self.assertRaises(RuntimeError):
                 media.normalize_video(str(src), "clip.mov")
+
+
+class MediaCacheTests(unittest.TestCase):
+    def setUp(self):
+        os.makedirs("temp_mebli", exist_ok=True)
+        self.cache_dir = tempfile.mkdtemp(prefix="mebli-cache-")
+        self.env = patch.dict(os.environ, {"PROCESSED_MEDIA_CACHE_DIR": self.cache_dir})
+        self.env.start()
+        self.addCleanup(self.env.stop)
+
+    @staticmethod
+    def metadata(content, modified="2026-12-21T00:00:00Z"):
+        return {
+            "md5Checksum": hashlib.md5(content).hexdigest(),
+            "size": str(len(content)),
+            "modifiedTime": modified,
+        }
+
+    @staticmethod
+    def item(file_id, name):
+        return {"row_idx": 2, "data": [file_id, name, "Various"], "counter": 0}
+
+    def test_compliant_photo_fast_path_no_reencode(self):
+        src = Path("temp_mebli/compliant.jpg")
+        Image.new("RGB", (1000, 800), (10, 80, 40)).save(src, "JPEG", quality=90)
+        before = src.read_bytes()
+        out = media.optimize_media_geometry(str(src), "compliant.jpg", "image/jpeg")
+        self.assertEqual(out, str(src))
+        self.assertEqual(src.read_bytes(), before)
+
+        progressive = Path("temp_mebli/progressive.jpg")
+        Image.new("RGB", (1000, 800)).save(progressive, "JPEG", progressive=True)
+        self.assertFalse(media.is_compliant_photo(str(progressive), "progressive.jpg"))
+
+    def test_same_drive_id_processed_once_but_items_preserved(self):
+        content = b"video-content"
+        calls = {"metadata": 0, "download": 0, "process": 0, "frame": 0}
+
+        def metadata(drive, file_id):
+            calls["metadata"] += 1
+            return self.metadata(content)
+
+        def download(drive, file_id, path):
+            calls["download"] += 1
+            Path(path).write_bytes(content)
+
+        def process(path, name, mime):
+            calls["process"] += 1
+            out = Path("temp_mebli/optimized-once.mp4")
+            out.write_bytes(b"optimized")
+            return str(out)
+
+        def frame(path, out):
+            calls["frame"] += 1
+            Path(out).write_bytes(b"frame")
+            return out
+
+        local_files, stats = [], publisher.new_media_stats()
+        with patch.object(service, "get_drive_file_metadata", side_effect=metadata), \
+                patch.object(service, "download_file_from_drive", side_effect=download), \
+                patch.object(media, "optimize_media_geometry", side_effect=process), \
+                patch.object(media, "extract_video_frame", side_effect=frame):
+            items, ai = publisher.prepare_media_items(
+                [self.item("same-id", "a.mp4"), self.item("same-id", "a.mp4")],
+                object(), local_files, stats)
+        self.assertEqual(len(items), 2)
+        self.assertEqual(calls, {"metadata": 1, "download": 1, "process": 1, "frame": 1})
+        self.assertEqual(stats["dedup_drive_id"], 1)
+        self.assertEqual(len(ai), 1)
+
+    def test_different_ids_same_content_hash_processed_once(self):
+        content = b"same-photo"
+        calls = {"download": 0, "process": 0}
+
+        def download(drive, file_id, path):
+            calls["download"] += 1
+            Path(path).write_bytes(content)
+
+        def process(path, name, mime):
+            calls["process"] += 1
+            out = Path("temp_mebli/optimized-photo.jpg")
+            Image.new("RGB", (100, 100)).save(out)
+            return str(out)
+
+        local_files, stats = [], publisher.new_media_stats()
+        with patch.object(service, "get_drive_file_metadata", return_value=None), \
+                patch.object(service, "download_file_from_drive", side_effect=download), \
+                patch.object(media, "optimize_media_geometry", side_effect=process):
+            items, ai = publisher.prepare_media_items(
+                [self.item("id-1", "a.jpg"), self.item("id-2", "b.jpg")],
+                object(), local_files, stats)
+        self.assertEqual(len(items), 2)
+        self.assertEqual(calls, {"download": 2, "process": 1})
+        self.assertEqual(stats["dedup_content"], 1)
+        self.assertEqual(stats["cache_bypassed"], 2)
+        self.assertEqual(len(ai), 1)
+
+    def test_cross_run_cache_hit_miss_and_stale_metadata(self):
+        content = b"cached-video"
+        meta = self.metadata(content)
+        calls = {"download": 0, "process": 0, "frame": 0}
+
+        def download(drive, file_id, path):
+            calls["download"] += 1
+            Path(path).write_bytes(content)
+
+        def process(path, name, mime):
+            calls["process"] += 1
+            out = Path(f"temp_mebli/cached-{calls['process']}.mp4")
+            out.write_bytes(b"optimized")
+            return str(out)
+
+        def frame(path, out):
+            calls["frame"] += 1
+            Path(out).write_bytes(b"frame")
+            return out
+
+        with patch.object(service, "get_drive_file_metadata", return_value=meta), \
+                patch.object(service, "download_file_from_drive", side_effect=download), \
+                patch.object(media, "optimize_media_geometry", side_effect=process), \
+                patch.object(media, "extract_video_frame", side_effect=frame):
+            local1, stats1 = [], publisher.new_media_stats()
+            items1, ai1 = publisher.prepare_media_items(
+                [self.item("video-id", "v.mp4")], object(), local1, stats1)
+            publisher.clean_up_local_files(local1 + [items1[0]["local_path"], ai1[0]])
+            self.assertTrue(os.path.exists(items1[0]["local_path"]))
+            self.assertTrue(os.path.exists(ai1[0]))
+
+            local2, stats2 = [], publisher.new_media_stats()
+            items2, ai2 = publisher.prepare_media_items(
+                [self.item("video-id", "v.mp4")], object(), local2, stats2)
+            self.assertEqual(calls, {"download": 1, "process": 1, "frame": 1})
+            self.assertEqual(stats2["cache_hits"], 1)
+            self.assertEqual(items2[0]["local_path"], items1[0]["local_path"])
+            self.assertEqual(ai2, ai1)
+
+            stale = self.metadata(content, modified="2026-12-22T00:00:00Z")
+            with patch.object(service, "get_drive_file_metadata", return_value=stale):
+                local3, stats3 = [], publisher.new_media_stats()
+                publisher.prepare_media_items(
+                    [self.item("video-id", "v.mp4")], object(), local3, stats3)
+            self.assertEqual(stats3["cache_misses"], 1)
+            self.assertEqual(calls["download"], 2)
+            self.assertEqual(calls["process"], 2)
+
+    def test_metadata_mismatch_is_not_cached_and_prune_keeps_foreign_files(self):
+        content = b"actual"
+        wrong_meta = self.metadata(b"other")
+        fingerprint = media_cache.source_fingerprint("id-x", wrong_meta)
+
+        def download(drive, file_id, path):
+            Path(path).write_bytes(content)
+
+        def process(path, name, mime):
+            out = Path("temp_mebli/mismatch.jpg")
+            Image.new("RGB", (100, 100)).save(out)
+            return str(out)
+
+        with patch.object(service, "get_drive_file_metadata", return_value=wrong_meta), \
+                patch.object(service, "download_file_from_drive", side_effect=download), \
+                patch.object(media, "optimize_media_geometry", side_effect=process):
+            publisher.prepare_media_items(
+                [self.item("id-x", "x.jpg")], object(), [], publisher.new_media_stats())
+        self.assertIsNone(media_cache.lookup(fingerprint, False))
+
+        foreign = Path(self.cache_dir, "foreign.txt")
+        foreign.write_text("keep")
+        with patch.object(config, "PROCESSED_MEDIA_CACHE_MAX_ENTRIES", 1):
+            for idx in range(3):
+                data = f"content-{idx}".encode()
+                fp = media_cache.source_fingerprint(f"id-{idx}", self.metadata(data))
+                src = Path(f"temp_mebli/prune-{idx}.jpg")
+                Image.new("RGB", (10 + idx, 10)).save(src)
+                media_cache.store(fp, str(src), None, False)
+        entries = [p for p in Path(self.cache_dir).iterdir()
+                   if p.is_dir() and len(p.name) == 64]
+        self.assertLessEqual(len(entries), 1)
+        self.assertEqual(foreign.read_text(), "keep")
 
 
 class HostingTests(unittest.TestCase):
@@ -218,6 +398,52 @@ class GeminiTests(unittest.TestCase):
             text = service.generate_multimodal_caption(
                 [str(self.photo)], "furniture park", "01.01.2026", 0)
         return text, client
+
+    def test_dynamic_discovery_new_names_filters_preview_latest_pro_last(self):
+        def model(name, actions=("generateContent",)):
+            return pytypes.SimpleNamespace(
+                name=f"models/{name}", supported_actions=list(actions))
+
+        client = MagicMock()
+        client.models.list.return_value = [
+            model("gemini-3.7-pro"),
+            model("gemini-3.8-flash"),
+            model("gemini-3.8-flash-latest"),
+            model("gemini-flash-latest"),
+            model("gemini-3.9-flash-lite-preview-12-2026"),
+            model("gemini-4.0-flash-lite"),
+            model("gemini-3.6-flash-image"),
+            model("gemini-embedding-001", ("embedContent",)),
+            model("gemini-3.5-flash", ("embedContent",)),
+            model("gemini-3.4-flash-live"),
+            model("gemini-3.3-flash-computer-use"),
+            model("gemini-3.2-flash-deep-research"),
+            model("gemini-3.1-flash-tts"),
+            model("gemma-3-27b-it"),
+        ]
+        self.assertEqual(service.discover_gemini_models(client), [
+            "gemini-4.0-flash-lite",
+            "gemini-3.9-flash-lite-preview-12-2026",
+            "gemini-3.8-flash",
+            "gemini-3.7-pro",
+        ])
+
+    def test_dynamic_discovery_fallback_on_error_and_empty(self):
+        client = MagicMock()
+        client.models.list.side_effect = RuntimeError("list failed")
+        client.models.generate_content.return_value = pytypes.SimpleNamespace(
+            text="Гарна шафа і рівні зазори, як вам результат?")
+        with patch.object(service.genai, "Client", return_value=client):
+            text = service.generate_multimodal_caption(
+                [str(self.photo)], "furniture park", "01.01.2026", 0)
+        self.assertIn("шафа", text)
+        self.assertEqual(client.models.generate_content.call_args.kwargs["model"],
+                         config.GEMINI_FALLBACK_MODELS[0])
+
+        empty = MagicMock()
+        empty.models.list.return_value = []
+        self.assertEqual(service._gemini_models_to_try(empty),
+                         config.GEMINI_FALLBACK_MODELS[:config.GEMINI_MAX_MODEL_ATTEMPTS])
 
     def test_light_models_first_and_429_moves_next(self):
         calls = []

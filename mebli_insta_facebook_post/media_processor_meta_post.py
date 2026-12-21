@@ -79,7 +79,36 @@ def _video_is_compliant(local_path: str, probe: dict) -> bool:
     return True
 
 
-def normalize_video(local_path: str, filename: str, max_bytes: int = MAX_VIDEO_BYTES) -> str:
+def is_compliant_photo(local_path: str, filename: str) -> bool:
+    """True, якщо фото вже baseline RGB JPEG у межах Meta і не потребує обробки."""
+    if not filename.lower().endswith(('.jpg', '.jpeg')):
+        return False
+    try:
+        if os.path.getsize(local_path) > MAX_IMAGE_BYTES:
+            return False
+        with Image.open(local_path) as img:
+            if img.format != 'JPEG' or img.mode != 'RGB':
+                return False
+            if getattr(img, 'is_animated', False):
+                return False
+            if max(img.size) > MAX_IMAGE_SIDE:
+                return False
+            ratio = img.width / img.height if img.height else 0
+            if ratio < 0.8 or ratio > 1.91:
+                return False
+            if img.info.get('progressive') or img.info.get('progression'):
+                return False
+            try:
+                orientation = img.getexif().get(274)
+            except Exception:
+                orientation = None
+            return orientation in (None, 1)
+    except Exception:
+        return False
+
+
+def normalize_video(local_path: str, filename: str, max_bytes: int = MAX_VIDEO_BYTES,
+                    output_path: str | None = None) -> str:
     """Нормалізує відео в MP4/H.264/AAC, ≤1080×1920 і цільово ≤90 MB.
 
     Помилка тут навмисно гучна: група не пропускається, запуск має впасти видимо.
@@ -92,9 +121,9 @@ def normalize_video(local_path: str, filename: str, max_bytes: int = MAX_VIDEO_B
         return local_path
 
     duration = float((probe.get('format') or {}).get('duration') or 0)
-    os.makedirs('temp_mebli', exist_ok=True)
     base_name = filename.rsplit('.', 1)[0]
-    optimized_path = os.path.join('temp_mebli', f"post_ready_{base_name}.mp4")
+    optimized_path = output_path or os.path.join('temp_mebli', f"post_ready_{base_name}.mp4")
+    os.makedirs(os.path.dirname(os.path.abspath(optimized_path)), exist_ok=True)
     vf = (
         "scale='min(1080,iw)':'min(1920,ih)':force_original_aspect_ratio=decrease,"
         "scale=trunc(iw/2)*2:trunc(ih/2)*2,fps=30,format=yuv420p"
@@ -128,12 +157,19 @@ def normalize_video(local_path: str, filename: str, max_bytes: int = MAX_VIDEO_B
     raise RuntimeError(f"Не вдалося нормалізувати відео {filename} до MP4 ≤{max_bytes} байтів: {last_error}")
 
 
-def optimize_media_geometry(local_path: str, filename: str, mime_type: str) -> str:
-    """Нормалізує медіа під Meta; помилка обробки валить запуск гучно."""
+def optimize_media_geometry(local_path: str, filename: str, mime_type: str,
+                            output_path: str | None = None) -> str:
+    """Нормалізує медіа під Meta; помилка обробки валить запуск гучно.
+
+    Уже придатне фото/відео повертається без перекодування тим самим шляхом.
+    """
     if not os.path.exists(local_path):
         raise FileNotFoundError(f"Локальний файл медіа відсутній: {local_path}")
     if filename.lower().endswith(VIDEO_EXTENSIONS):
-        return normalize_video(local_path, filename)
+        return normalize_video(local_path, filename, output_path=output_path)
+    if is_compliant_photo(local_path, filename):
+        print(f"🖼️ Фото вже відповідає JPEG/RGB/≤1440/≤8 MB/пропорціям: {filename}")
+        return local_path
 
     try:
         with Image.open(local_path) as source:
@@ -145,8 +181,8 @@ def optimize_media_geometry(local_path: str, filename: str, mime_type: str) -> s
             ratio = w / h
             base_name = filename.rsplit('.', 1)[0]
             new_filename = f"post_ready_{base_name}.jpg" if not base_name.startswith('post_ready_') else f"{base_name}.jpg"
-            os.makedirs('temp_mebli', exist_ok=True)
-            optimized_path = os.path.join('temp_mebli', new_filename)
+            optimized_path = output_path or os.path.join('temp_mebli', new_filename)
+            os.makedirs(os.path.dirname(os.path.abspath(optimized_path)), exist_ok=True)
             if ratio < 0.8 or ratio > 1.91:
                 print(f"📐 Оптимізація геометрії ({ratio:.2f}) для: {filename}")
                 new_w = int(math.ceil(h * 0.8)) if ratio < 0.8 else w

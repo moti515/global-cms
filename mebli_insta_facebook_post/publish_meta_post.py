@@ -41,6 +41,7 @@ import requests
 
 # Імпорт модулів проєкту
 import config_meta_post as config
+import media_cache_meta_post as media_cache
 import media_processor_meta_post as media_processor
 import service_manager_meta_post as service_manager
 
@@ -85,8 +86,10 @@ def wait_for_meta_container(container_id: str, access_token: str) -> bool:
 
 
 def clean_up_local_files(files: list):
-    """Видаляє тимчасові локальні файли без повторів."""
+    """Видаляє тимчасові локальні файли без повторів; cache ніколи не стирає."""
     for f in set(files):
+        if f and media_cache.is_cache_path(f):
+            continue
         if f and os.path.exists(f):
             try:
                 os.remove(f)
@@ -262,6 +265,163 @@ def publish_to_instagram(uploaded_media: list, full_caption: str) -> dict:
     return {"error": {"message": "Вичерпано спроби media_publish Instagram"}}
 
 
+def new_media_stats() -> dict:
+    return {
+        "cache_hits": 0, "cache_misses": 0, "cache_bypassed": 0,
+        "dedup_drive_id": 0, "dedup_content": 0,
+        "downloads": 0, "processed": 0, "compliant_fast_path": 0,
+        "frames_extracted": 0, "saved_processing": 0,
+    }
+
+
+def prepare_media_items(selected_group_items: list, drive, local_files: list,
+                        stats: dict) -> tuple[list, list]:
+    """Готує медіа без повторної обробки в межах запуску й між запусками.
+
+    Той самий Drive ID або той самий вміст обробляється/кадрується один раз,
+    але кожен рядок групи лишається окремим елементом поста. Cross-run cache
+    hit не скачує оригінал. Без повної Drive metadata cache не використовується.
+    """
+    os.makedirs('temp_mebli', exist_ok=True)
+    try:
+        os.makedirs(media_cache.cache_root(), exist_ok=True)
+    except OSError as e:
+        print(f"⚠️ Processed-media cache каталог недоступний: {e}")
+    media_items, ai_analysis_images = [], []
+    by_drive_id, by_metadata_content, by_content_hash = {}, {}, {}
+
+    def append_prepared(template: dict, source_name: str):
+        media_items.append({
+            "local_path": template["local_path"],
+            "is_video": template["is_video"],
+            "mime_type": template["mime_type"],
+            "source_name": source_name,
+        })
+        ai_path = template.get("frame_path") if template["is_video"] else template["local_path"]
+        if ai_path and ai_path not in ai_analysis_images:
+            ai_analysis_images.append(ai_path)
+
+    def register(template: dict, file_id: str, metadata_key=None, content_hash=None):
+        by_drive_id[file_id] = template
+        if metadata_key:
+            by_metadata_content[metadata_key] = template
+        if content_hash:
+            by_content_hash[content_hash] = template
+
+    for index, item in enumerate(selected_group_items):
+        f_id, f_name = item["data"][0], item["data"][1]
+        is_video = f_name.lower().endswith(('.mp4', '.mov', '.avi'))
+        mime_type = "video/mp4" if is_video else "image/jpeg"
+
+        if f_id in by_drive_id:
+            stats["dedup_drive_id"] += 1
+            stats["saved_processing"] += 1
+            print(f"♻️ Media dedup: той самий Drive ID уже підготовлено, повторно не обробляємо: {f_name}")
+            append_prepared(by_drive_id[f_id], f_name)
+            continue
+
+        metadata = None
+        try:
+            metadata = service_manager.get_drive_file_metadata(drive, f_id)
+        except Exception as e:
+            print(f"⚠️ Drive metadata недоступна для {f_name}; processed-media cache пропущено: {e}")
+        fingerprint = media_cache.source_fingerprint(f_id, metadata)
+        metadata_key = None
+        if fingerprint:
+            metadata_key = (fingerprint["md5_checksum"], fingerprint["size"])
+            if metadata_key in by_metadata_content:
+                stats["dedup_content"] += 1
+                stats["saved_processing"] += 1
+                print(f"♻️ Media dedup: той самий вміст за Drive metadata, повторно не обробляємо: {f_name}")
+                template = by_metadata_content[metadata_key]
+                register(template, f_id, metadata_key)
+                append_prepared(template, f_name)
+                continue
+            cached = media_cache.lookup(fingerprint, is_video)
+            if cached:
+                stats["cache_hits"] += 1
+                stats["saved_processing"] += 1
+                print(f"♻️ Media cache hit: без скачування й обробки: {f_name}")
+                template = {
+                    "local_path": cached["media_path"], "is_video": is_video,
+                    "mime_type": mime_type, "frame_path": cached.get("frame_path"),
+                }
+                register(template, f_id, metadata_key)
+                append_prepared(template, f_name)
+                continue
+            stats["cache_misses"] += 1
+            print(f"🗄️ Media cache miss: готуємо й кладемо в cache: {f_name}")
+        else:
+            stats["cache_bypassed"] += 1
+            print(f"🗄️ Media cache bypass: неповна Drive metadata, stale reuse заборонено: {f_name}")
+
+        safe_local_name = sanitize_filename(f"{index}_{f_id[:8]}_{f_name}")
+        local_path = os.path.join('temp_mebli', safe_local_name)
+        print(f"📥 Завантаження з Drive: {f_name} -> {safe_local_name}...")
+        try:
+            service_manager.download_file_from_drive(drive, f_id, local_path)
+        except Exception as e:
+            raise RuntimeError(f"КРИТИЧНА ПОМИЛКА скачування '{f_name}': {e}") from e
+        stats["downloads"] += 1
+
+        downloaded_md5, content_hash = media_cache.file_hashes(local_path)
+        if content_hash in by_content_hash:
+            stats["dedup_content"] += 1
+            stats["saved_processing"] += 1
+            print(f"♻️ Media dedup: той самий вміст за hash, повторно не обробляємо: {f_name}")
+            try:
+                os.remove(local_path)
+            except OSError:
+                local_files.append(local_path)
+            template = by_content_hash[content_hash]
+            register(template, f_id, metadata_key, content_hash)
+            append_prepared(template, f_name)
+            continue
+
+        local_files.append(local_path)
+        try:
+            optimized_path = media_processor.optimize_media_geometry(
+                local_path, safe_local_name, mime_type)
+        except Exception as e:
+            raise RuntimeError(f"КРИТИЧНА ПОМИЛКА обробки медіа '{f_name}': {e}") from e
+        if optimized_path == local_path:
+            stats["compliant_fast_path"] += 1
+            stats["saved_processing"] += 1
+        else:
+            stats["processed"] += 1
+            local_files.append(optimized_path)
+
+        frame_path = None
+        if is_video:
+            frame_candidate = os.path.join('temp_mebli', f"frame_{content_hash[:16]}.jpg")
+            extracted = media_processor.extract_video_frame(optimized_path, frame_candidate)
+            if extracted and os.path.exists(extracted):
+                frame_path = extracted
+                stats["frames_extracted"] += 1
+                local_files.append(extracted)
+
+        template = {
+            "local_path": optimized_path, "is_video": is_video,
+            "mime_type": mime_type, "frame_path": frame_path,
+        }
+        if fingerprint:
+            if downloaded_md5 != fingerprint["md5_checksum"] or os.path.getsize(local_path) != fingerprint["size"]:
+                print(f"⚠️ Drive metadata змінилася під час скачування {f_name}; у cache не кладемо.")
+            else:
+                cached = media_cache.store(fingerprint, optimized_path, frame_path, is_video)
+                if cached:
+                    template = {
+                        "local_path": cached["media_path"], "is_video": is_video,
+                        "mime_type": mime_type, "frame_path": cached.get("frame_path"),
+                    }
+                    print(f"🗄️ Media cache store: готове медіа збережено для наступних запусків: {f_name}")
+        register(template, f_id, metadata_key, content_hash)
+        append_prepared(template, f_name)
+
+    print("MEDIA_CACHE " + json.dumps(stats, ensure_ascii=False, sort_keys=True))
+    return media_items, ai_analysis_images
+
+
 def main():
     if len(sys.argv) < 3:
         print("💡 Необхідно передати параметри. Запуск: python main.py <mode> <tab_name>")
@@ -355,46 +515,21 @@ def main():
 
     os.makedirs('temp_mebli', exist_ok=True)
     local_files, media_items, uploaded_media, ai_analysis_images = [], [], [], []
+    media_stats = new_media_stats()
     result_summary = {
         "mode": mode, "group": category_name, "date": target_date,
         "lang": lang_value, "files": len(selected_group_items),
         "provider": "facebook-direct" if mode == "fb_post" else "pending",
         "gemini_model": None, "post_id": None, "status": "started",
+        "media_cache": media_stats,
     }
     try:
-        for item in selected_group_items:
-            f_id, f_name = item["data"][0], item["data"][1]
-            safe_local_name = sanitize_filename(f"{f_id[:8]}_{f_name}")
-            local_path = os.path.join('temp_mebli', safe_local_name)
-            print(f"📥 Завантаження з Drive: {f_name} -> {safe_local_name}...")
-            try:
-                service_manager.download_file_from_drive(drive, f_id, local_path)
-            except Exception as e:
-                print(f"❌ КРИТИЧНА ПОМИЛКА скачування '{f_name}': {e}")
-                sys.exit(1)
-            local_files.append(local_path)
-            is_video = safe_local_name.lower().endswith(('.mp4', '.mov', '.avi'))
-            mime_type = "video/mp4" if is_video else "image/jpeg"
-            try:
-                optimized_path = media_processor.optimize_media_geometry(
-                    local_path, safe_local_name, mime_type)
-            except Exception as e:
-                print(f"❌ КРИТИЧНА ПОМИЛКА обробки медіа '{f_name}': {e}")
-                sys.exit(1)
-            if optimized_path != local_path:
-                local_files.append(optimized_path)
-            media_items.append({
-                "local_path": optimized_path, "is_video": is_video,
-                "mime_type": mime_type, "source_name": f_name,
-            })
-            if is_video:
-                frame_path = os.path.join('temp_mebli', f"frame_{f_id}.jpg")
-                extracted = media_processor.extract_video_frame(optimized_path, frame_path)
-                if extracted and os.path.exists(extracted):
-                    ai_analysis_images.append(extracted)
-                    local_files.append(extracted)
-            else:
-                ai_analysis_images.append(optimized_path)
+        try:
+            media_items, ai_analysis_images = prepare_media_items(
+                selected_group_items, drive, local_files, media_stats)
+        except Exception as e:
+            print(f"❌ {e}")
+            sys.exit(1)
 
         # Опис генеруємо до тимчасового хостингу, щоб TTL URL не згорав.
         header_text = media_processor.get_manufacturer_header(

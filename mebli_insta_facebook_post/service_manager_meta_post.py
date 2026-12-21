@@ -52,6 +52,14 @@ def download_file_from_drive(drive_service, file_id, local_path):
     return local_path
 
 
+def get_drive_file_metadata(drive_service, file_id):
+    """Metadata для processed-media cache без скачування оригіналу."""
+    return drive_service.files().get(
+        fileId=file_id,
+        fields="id,name,mimeType,size,md5Checksum,modifiedTime",
+    ).execute()
+
+
 def read_current_language(sheets_service, lang_cell_range: str) -> str:
     """Зчитує мовний код (UK, EN, DE) з вказаної комірки налаштувань."""
     try:
@@ -484,6 +492,124 @@ def _gemini_config():
     return types.GenerateContentConfig(**kwargs)
 
 
+_GEMINI_EXCLUDED_MARKERS = (
+    'embedding', 'embed', 'image', 'imagen', 'audio', 'tts', 'live',
+    'robotics', 'computer-use', 'computer_use', 'deep-research',
+    'deep_research', 'research', 'veo', 'lyria', 'native-audio',
+    'dialog', 'aqa', 'learnlm', 'gemma', 'nano-banana',
+)
+
+
+def _model_actions(model) -> set:
+    raw = (getattr(model, 'supported_actions', None)
+           or getattr(model, 'supported_generation_methods', None)
+           or getattr(model, 'supportedGenerationMethods', None)
+           or [])
+    actions = set()
+    for action in raw:
+        value = str(getattr(action, 'value', action)).strip()
+        actions.add(value)
+        actions.add(value.replace('_', '').replace('-', '').lower())
+    return actions
+
+
+def _gemini_model_rank(name: str):
+    """Ключ сортування: lite < flash < pro, стабільні перед preview/latest."""
+    lowered = name.lower()
+    if 'flash-lite' in lowered or re.search(r'(?:^|-)lite(?:-|$)', lowered):
+        model_class = 0
+    elif 'flash' in lowered:
+        model_class = 1
+    elif re.search(r'(?:^|-)pro(?:-|$)', lowered):
+        model_class = 2
+    else:
+        return None
+    version_match = re.search(r'gemini-(\d+(?:\.\d+)?)', lowered)
+    version = tuple(int(x) for x in version_match.group(1).split('.')) if version_match else (999,)
+    version = version + (0,) * (3 - len(version))
+    is_preview = any(marker in lowered for marker in ('preview', 'experimental', '-exp'))
+    is_latest = lowered.endswith('-latest') or '-latest-' in lowered
+    # Стабільна конкретна модель першою, latest-аліас після неї, preview останнім
+    # у своєму класі. Всередині одного типу версія зростає від нижчої до вищої.
+    stability = 2 if is_preview else (1 if is_latest else 0)
+    return model_class, stability, version, lowered
+
+
+def _gemini_canonical_name(name: str) -> str:
+    """Канонічна назва для прибирання дублів latest/preview/ревізій."""
+    canonical = name.lower()
+    canonical = re.sub(r'-latest$', '', canonical)
+    canonical = re.sub(r'-(?:preview|experimental|exp)(?:-.*)?$', '', canonical)
+    canonical = re.sub(r'-\d{3}$', '', canonical)
+    canonical = re.sub(r'-\d{2}-\d{2}$', '', canonical)
+    return canonical
+
+
+def discover_gemini_models(client) -> list:
+    """Опитує Gemini API й повертає лише придатні моделі опису медіа.
+
+    Придатна модель: gemini-*, підтримує generateContent, належить до
+    lite/flash/pro і не є спеціалізованою image/audio/live/embedding тощо.
+    Нові назви підхоплюються без правки коду.
+    """
+    candidates = {}
+    for model in client.models.list():
+        raw_name = str(getattr(model, 'name', '') or '').strip()
+        name = raw_name[7:] if raw_name.startswith('models/') else raw_name
+        lowered = name.lower()
+        if not lowered.startswith('gemini-'):
+            continue
+        actions = _model_actions(model)
+        if 'generateContent' not in actions and 'generatecontent' not in actions:
+            continue
+        if any(marker in lowered for marker in _GEMINI_EXCLUDED_MARKERS):
+            continue
+        rank = _gemini_model_rank(name)
+        if rank is None:
+            continue
+        canonical = _gemini_canonical_name(name)
+        previous = candidates.get(canonical)
+        # Для однієї канонічної моделі лишаємо найстабільніший варіант:
+        # конкретна стабільна > latest > preview; при рівності — коротшу назву.
+        candidate_rank = (rank[0], rank[1], rank[2], len(name), lowered)
+        if previous is None or candidate_rank < previous[0]:
+            candidates[canonical] = (candidate_rank, name, rank)
+
+    values = list(candidates.values())
+    concrete_classes = {
+        rank[0] for _, name, rank in values
+        if re.search(r'gemini-\d', name.lower())
+    }
+    filtered = []
+    for item in values:
+        _, name, rank = item
+        lowered = name.lower()
+        # Generic latest-аліас дублює конкретну модель того ж класу.
+        if ('latest' in lowered and not re.search(r'gemini-\d', lowered)
+                and rank[0] in concrete_classes):
+            continue
+        filtered.append(item)
+    ordered = sorted(filtered, key=lambda item: item[2])
+    return [name for _, name, _ in ordered]
+
+
+def _gemini_models_to_try(client) -> list:
+    """Динамічний список; hardcoded лише fallback при збої/порожньому результаті."""
+    try:
+        discovered = discover_gemini_models(client)
+    except Exception as list_err:
+        print(f"⚠️ Не вдалося опитати моделі Gemini, використовуємо fallback-список: {list_err}")
+        discovered = []
+    if discovered:
+        capped = discovered[:config.GEMINI_MAX_MODEL_ATTEMPTS]
+        print(f"🤖 Gemini: придатних моделей знайдено {len(discovered)}; "
+              f"порядок спроб: {', '.join(capped)}")
+        return capped
+    fallback = list(config.GEMINI_FALLBACK_MODELS)[:config.GEMINI_MAX_MODEL_ATTEMPTS]
+    print(f"⚠️ Gemini: динамічний список порожній; fallback-порядок: {', '.join(fallback)}")
+    return fallback
+
+
 def generate_multimodal_caption(image_paths, category, date_str, lang_idx):
     """Генерує опис Gemini: легкі моделі першими, помилки класифікуються.
 
@@ -542,27 +668,16 @@ def generate_multimodal_caption(image_paths, category, date_str, lang_idx):
         client = genai.Client(api_key=gemini_key)
         contents = _caption_contents(prompt, image_paths, max_images=2, max_side=768)
 
-        # Явний порядок від легких до вищих; models.list() лише відсікає недоступні.
-        models_to_try = list(config.GEMINI_MODELS)
-        try:
-            available = set()
-            for m in client.models.list():
-                name = str(getattr(m, 'name', '')).replace('models/', '')
-                actions = getattr(m, 'supported_actions', []) or []
-                if name and ('generateContent' in actions or not actions):
-                    available.add(name)
-            if available:
-                models_to_try = [m for m in models_to_try if m in available]
-        except Exception as list_err:
-            print(f"⚠️ Не вдалося звірити список моделей Gemini: {list_err}")
+        # Щоразу опитуємо API: нові назви підхоплюються самі, hardcoded — fallback.
+        models_to_try = _gemini_models_to_try(client)
         if not models_to_try:
-            print("⚠️ Жодна модель з явного списку Gemini недоступна цьому ключу.")
+            print("⚠️ Немає жодної придатної моделі Gemini.")
             LAST_CAPTION_PROVIDER = 'fallback-no-model'
             return _fallback_caption(pref, category, date_str)
 
         gen_config = _gemini_config()
         invalid_answers = 0
-        for model_id in models_to_try[:6]:
+        for model_id in models_to_try[:config.GEMINI_MAX_MODEL_ATTEMPTS]:
             attempt = 0
             simplified_400 = False
             while attempt < 2:
