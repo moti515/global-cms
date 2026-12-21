@@ -47,6 +47,15 @@ jobs:
         pip install -r mebli_insta_facebook_post/requirements.txt
 
     # --- КРОК 1: ЗАПУСК ЗВИЧАЙНИХ ПОСТІВ ---
+    - name: Відновлення processed-media cache
+      if: github.event.inputs.forced_mode != 'ig_story'
+      uses: actions/cache/restore@v4
+      with:
+        path: .cache/mebli-processed-media
+        key: mebli-processed-media-v2-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
+        restore-keys: |
+          mebli-processed-media-v2-${{ runner.os }}-
+
     - name: Запуск публікатора постів (FB / IG Post)
       if: github.event.inputs.forced_mode != 'ig_story'
       working-directory: mebli_insta_facebook_post
@@ -66,6 +75,7 @@ jobs:
         CLOUDINARY_CLOUD_NAME: ${{ secrets.CLOUDINARY_CLOUD_NAME }}
         CLOUDINARY_API_KEY: ${{ secrets.CLOUDINARY_API_KEY }}
         CLOUDINARY_API_SECRET: ${{ secrets.CLOUDINARY_API_SECRET }}
+        PROCESSED_MEDIA_CACHE_DIR: ${{ github.workspace }}/.cache/mebli-processed-media
       run: |
         echo "📋 [Система] Режим: [${{ github.event.inputs.forced_mode }}]"
         python publish_meta_post.py ${{ github.event.inputs.forced_mode }} "Меблі"
@@ -90,6 +100,13 @@ jobs:
         GITHUB_STAGING_BRANCH: "tmp-story-assets"
       run: |
         python publish_content_mebli_storys.py ${{ github.event.inputs.forced_mode }} "Меблі"
+
+    - name: Збереження processed-media cache
+      if: always() && github.event.inputs.forced_mode != 'ig_story'
+      uses: actions/cache/save@v4
+      with:
+        path: .cache/mebli-processed-media
+        key: mebli-processed-media-v2-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
 
     - name: Підсумок запуску
       if: always()
