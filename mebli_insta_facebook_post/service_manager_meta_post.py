@@ -136,11 +136,20 @@ def verify_public_url(url: str, expected_size: int, mime_type: str, attempts: in
             length = res.headers.get('Content-Length')
             content_range = res.headers.get('Content-Range') or ''
             size_ok = True
+            exact_size_known = False
             if content_range and '/' in content_range:
-                size_ok = content_range.rsplit('/', 1)[-1].strip() == str(expected_size)
+                total = content_range.rsplit('/', 1)[-1].strip()
+                size_ok = total == str(expected_size)
+                exact_size_known = size_ok
             elif length and res.status_code == 200:
                 size_ok = int(length) == expected_size
-            if res.status_code in (200, 206) and content_type.startswith(expected_prefix) and size_ok:
+                exact_size_known = size_ok
+            # raw.githubusercontent.com віддає .mp4 як application/octet-stream.
+            # Це справні байти, якщо повний розмір точно збігся; без точного
+            # розміру octet-stream сліпо не приймаємо. HTML/text і далі відхиляємо.
+            type_ok = content_type.startswith(expected_prefix) or (
+                content_type == 'application/octet-stream' and exact_size_known)
+            if res.status_code in (200, 206) and type_ok and size_ok:
                 return True
             print(f"⚠️ URL ще не готовий ({attempt}/{attempts}): status={res.status_code}, "
                   f"type={content_type or '-'}, length={length or '-'}")
@@ -358,6 +367,7 @@ def upload_media_for_instagram(local_paths: list) -> list:
     впали, функція кидає помилку, а головний скрипт гучно завершується sys.exit(1).
     """
     # 1) Основний шлях одним комітом.
+    github_error = None
     try:
         uploaded = upload_github_staging_batch(local_paths)
         for item in uploaded:
@@ -371,6 +381,7 @@ def upload_media_for_instagram(local_paths: list) -> list:
                 raise RuntimeError(f"GitHub raw URL не віддає файл: {item['url']}")
         return uploaded
     except Exception as e:
+        github_error = str(e)
         print(f"⚠️ GitHub-staging недоступний, переходимо до безкоштовних резервів: {e}")
 
     # 2) Резерви пофайлово; частково завантажені файли чистимо при загальній помилці.
@@ -402,7 +413,8 @@ def upload_media_for_instagram(local_paths: list) -> list:
                     errors.append(f"{name}: {e}")
                     print(f"⚠️ Резерв {name} не спрацював для {filename}: {e}")
             if not chosen:
-                raise RuntimeError(f"Жоден хостинг не прийняв {filename}: " + '; '.join(errors))
+                all_errors = ([f"github: {github_error}"] if github_error else []) + errors
+                raise RuntimeError(f"Жоден хостинг не прийняв {filename}: " + '; '.join(all_errors))
             chosen.update({'local_path': local_path, 'is_video': is_video,
                            'mime_type': mime_type, 'size': size})
             uploaded.append(chosen)

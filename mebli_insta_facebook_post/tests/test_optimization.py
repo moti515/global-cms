@@ -328,6 +328,34 @@ class HostingTests(unittest.TestCase):
                 patch.object(service.requests, "get", return_value=bad):
             self.assertFalse(service.verify_public_url("https://x/a.jpg", size, "image/jpeg", attempts=1))
 
+    def test_verify_public_url_octet_stream_requires_exact_size(self):
+        size = 8_400_000
+        exact = FakeResponse(headers={
+            "Content-Type": "application/octet-stream", "Content-Length": str(size)})
+        exact_range = FakeResponse(status_code=206, headers={
+            "Content-Type": "application/octet-stream", "Content-Length": "1024",
+            "Content-Range": f"bytes 0-1023/{size}"})
+        wrong_size = FakeResponse(headers={
+            "Content-Type": "application/octet-stream", "Content-Length": str(size + 1)})
+        unknown_size = FakeResponse(headers={
+            "Content-Type": "application/octet-stream"})
+        html = FakeResponse(headers={
+            "Content-Type": "text/html", "Content-Length": str(size)})
+        with patch.object(service.requests, "head", return_value=exact):
+            self.assertTrue(service.verify_public_url(
+                "https://raw.githubusercontent.com/o/r/sha/.staging_posts/a.mp4",
+                size, "video/mp4", attempts=1))
+        with patch.object(service.requests, "head", return_value=exact_range):
+            self.assertTrue(service.verify_public_url(
+                "https://raw.githubusercontent.com/o/r/sha/.staging_posts/a.mp4",
+                size, "video/mp4", attempts=1))
+        for response in (wrong_size, unknown_size, html):
+            with patch.object(service.requests, "head", return_value=response), \
+                    patch.object(service.requests, "get", return_value=response):
+                self.assertFalse(service.verify_public_url(
+                    "https://raw.githubusercontent.com/o/r/sha/.staging_posts/a.mp4",
+                    size, "video/mp4", attempts=1))
+
     def test_verify_public_url_backoff_success_after_404_and_wait_cap(self):
         size = self.photo.stat().st_size
         not_found = FakeResponse(status_code=404, text="404: Not Found",
@@ -428,8 +456,10 @@ class HostingTests(unittest.TestCase):
                 patch.object(service, "_upload_litterbox", side_effect=RuntimeError("l")), \
                 patch.object(service, "_upload_imagekit", return_value=None), \
                 patch.object(service, "_upload_imgbb", return_value=None):
-            with self.assertRaises(RuntimeError):
+            with self.assertRaises(RuntimeError) as ctx:
                 service.upload_media_for_instagram([str(self.photo)])
+        self.assertIn("github: gh", str(ctx.exception))
+        self.assertIn("litterbox: l", str(ctx.exception))
 
 
 class ResultStatusTests(unittest.TestCase):
