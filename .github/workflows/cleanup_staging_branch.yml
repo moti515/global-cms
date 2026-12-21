@@ -1,0 +1,43 @@
+name: Cleanup GitHub Staging Branch
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: 'Введіть RESET, щоб обнулити технічну гілку tmp-story-assets'
+        required: true
+        type: string
+  schedule:
+    - cron: '17 3 * * 0'
+
+concurrency:
+  group: publish-furniture-content
+  cancel-in-progress: false
+
+jobs:
+  cleanup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - name: Перевірка коду репозиторію
+        uses: actions/checkout@v7
+
+      - name: Налаштування Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Встановлення requests
+        run: pip install 'requests>=2.31.0,<3.0.0'
+
+      - name: Безпечне обнулення staging-гілки
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          STAGING_BRANCH: tmp-story-assets
+          RESET_CONFIRM: ${{ github.event.inputs.confirm }}
+        run: python .github/scripts/reset_staging_branch.py
