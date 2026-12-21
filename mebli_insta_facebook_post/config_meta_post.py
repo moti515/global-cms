@@ -25,6 +25,33 @@ IMAGEKIT_PRIVATE_KEY = os.environ.get("IMAGEKIT_PRIVATE_KEY")
 IMGBB_API_KEY = os.environ.get("IMGBB_API_KEY")
 GDRIVE_SERVICE_ACCOUNT_KEY = os.environ.get("GDRIVE_SERVICE_ACCOUNT_KEY")
 
+# Meta Graph API: Instagram-сторіс уже працюють на v26.0; пости уніфіковано з ними.
+GRAPH_API_VERSION = os.environ.get("GRAPH_API_VERSION", "v26.0")
+
+# GitHub-staging для Instagram (та сама технічна гілка, що й у сторіс).
+GITHUB_TOKEN = os.environ.get("GITHUB_TOKEN")
+GITHUB_REPOSITORY = os.environ.get("GITHUB_REPOSITORY")
+GITHUB_RUN_ID = os.environ.get("GITHUB_RUN_ID", "local")
+GITHUB_STAGING_BRANCH = os.environ.get("GITHUB_STAGING_BRANCH", "tmp-story-assets")
+
+# Опційний безкоштовний резерв Cloudinary. Без цих ENV код його просто пропускає;
+# новий акаунт автоматично не реєструється.
+CLOUDINARY_CLOUD_NAME = os.environ.get("CLOUDINARY_CLOUD_NAME")
+CLOUDINARY_API_KEY = os.environ.get("CLOUDINARY_API_KEY")
+CLOUDINARY_API_SECRET = os.environ.get("CLOUDINARY_API_SECRET")
+
+# Gemini: явний порядок від найлегших моделей до вищих. Застарілі 2.5 тут свідомо
+# відсутні; фактичну доступність код додатково звіряє з models.list() акаунта.
+GEMINI_MODELS = [
+    "gemini-3.1-flash-lite",
+    "gemini-3.5-flash-lite",
+    "gemini-3.6-flash",
+    "gemini-3.7-flash",
+    "gemini-3.8-flash",
+]
+GEMINI_REQUEST_TIMEOUT_MS = 25_000
+GEMINI_TOTAL_BUDGET_SECONDS = 90
+
 # 📊 КОНФІГУРАЦІЯ ТАБЛИЦЬ
 SPREADSHEET_ID = '1dPObaOYc2C_NuDfgaFXMM9KByjGAVrIiOsiOuY6c6v0'
 TAB_NAME = "Меблі"
@@ -44,6 +71,11 @@ LANG_CONFIG = {
         "ergonomics": "Ергономіка та проектування: Корисні стандарти та розміри, яких варто дотримуватися при проектуванні меблів.",
         "link_in_bio": "🔗 Посилання на портфоліо — у шапці нашого профілю!",
         "fallback_caption": "Чудова робота нашої команди! Як вам результат? 👇😊",
+        "fallback_captions": [
+            "Чудова робота нашої команди! Як вам результат? 👇😊",
+            "Ще один меблевий проєкт, де деталі вирішують усе. 👇",
+            "Точність, матеріали й трохи магії майстерні. Як вам? ✨",
+        ],
         "no_gemini_caption": "Якісні меблі для вашого затишку! 👇✨ #меблі #інтерєр"
     },
     1: {  # 🇬🇧 Англійська
@@ -55,6 +87,11 @@ LANG_CONFIG = {
         "ergonomics": "Ergonomics and Design: Useful standards and dimensions to follow when designing furniture.",
         "link_in_bio": "🔗 Portfolio link is in our bio!",
         "fallback_caption": "Great work by our team! How do you like the result? 👇😊",
+        "fallback_captions": [
+            "Great work by our team! How do you like the result? 👇😊",
+            "Another furniture project where the details make the difference. 👇",
+            "Precision, materials and a little workshop magic. What do you think? ✨",
+        ],
         "no_gemini_caption": "Quality furniture for your comfort! 👇✨ #furniture #interiordesign"
     },
     2: {  # 🇩🇪 Німецька
@@ -66,6 +103,11 @@ LANG_CONFIG = {
         "ergonomics": "Ergonomie und Konstruktion: Nützliche Standards und Maße, die bei der Möbelkonstruktion beachtet werden sollten.",
         "link_in_bio": "🔗 Link zum Portfolio finden Sie in unserer Bio!",
         "fallback_caption": "Tolle Arbeit unseres Teams! Wie gefällt Ihnen das Ergebnis? 👇😊",
+        "fallback_captions": [
+            "Tolle Arbeit unseres Teams! Wie gefällt Ihnen das Ergebnis? 👇😊",
+            "Noch ein Möbelprojekt, bei dem die Details den Unterschied machen. 👇",
+            "Präzision, Materialien und ein bisschen Werkstattmagie. Was meinen Sie? ✨",
+        ],
         "no_gemini_caption": "Qualitätsmöbel für Ihr gemütliches Zuhause! 👇✨ #moebel #interieur"
     }
 }

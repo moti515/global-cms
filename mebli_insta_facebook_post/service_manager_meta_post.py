@@ -20,6 +20,10 @@ import re
 import json
 import requests
 import time
+import base64
+import uuid
+import hashlib
+import random
 from PIL import Image as PILImage
 from google import genai
 from google.genai import types
@@ -64,6 +68,7 @@ def read_current_language(sheets_service, lang_cell_range: str) -> str:
 
 def update_sheets_registry_and_lang(sheets_service, items: list, current_tab: str, col_letter: str, lang_cell: str, next_lang: str):
     """Оновлює лічильники опублікованих файлів у таблиці та записує наступну мову."""
+    errors = []
     for item in items:
         new_val = item["counter"] + 1
         range_to_update = f"'{current_tab}'!{col_letter}{item['row_idx']}"
@@ -74,6 +79,7 @@ def update_sheets_registry_and_lang(sheets_service, items: list, current_tab: st
             ).execute()
             print(f"✍️ Лічильник рядка {item['row_idx']} збільшено до {new_val}.")
         except Exception as e:
+            errors.append(f"рядок {item['row_idx']}: {e}")
             print(f"⚠️ Помилка лічильника в Таблиці: {e}")
 
     try:
@@ -83,90 +89,313 @@ def update_sheets_registry_and_lang(sheets_service, items: list, current_tab: st
         ).execute()
         print(f"🔄 Мову на наступний раз змінено на: {next_lang}")
     except Exception as e:
+        errors.append(f"мова: {e}")
         print(f"⚠️ Не вдалося оновити комірку мови: {e}")
+    if errors:
+        # Пост уже опубліковано; мовчати не можна, інакше наступний запуск дасть дубль.
+        raise RuntimeError("Не вдалося оновити реєстр після публікації: " + "; ".join(errors))
+
+
+# Останній результат генерації для підсумкового рядка запуску (без секретів).
+LAST_CAPTION_MODEL = None
+LAST_CAPTION_PROVIDER = None
+
+
+def _media_kind(local_file_path: str):
+    filename = os.path.basename(local_file_path)
+    is_video = filename.lower().endswith(('.mp4', '.mov', '.avi'))
+    return filename, is_video, ("video/mp4" if is_video else "image/jpeg")
+
+
+def verify_public_url(url: str, expected_size: int, mime_type: str, attempts: int = 5) -> bool:
+    """Перевіряє, що URL віддає саме байти медіа: 200 + Content-Type + розмір."""
+    expected_prefix = "video/" if mime_type.startswith("video/") else "image/"
+    for attempt in range(1, attempts + 1):
+        try:
+            res = requests.head(url, allow_redirects=True, timeout=15)
+            if res.status_code in (403, 405) or not res.headers.get('Content-Type'):
+                res = requests.get(url, headers={'Range': 'bytes=0-0'}, stream=True, timeout=15)
+                res.close()
+            content_type = (res.headers.get('Content-Type') or '').split(';')[0].strip().lower()
+            length = res.headers.get('Content-Length')
+            content_range = res.headers.get('Content-Range') or ''
+            size_ok = True
+            if content_range and '/' in content_range:
+                size_ok = content_range.rsplit('/', 1)[-1].strip() == str(expected_size)
+            elif length and res.status_code == 200:
+                size_ok = int(length) == expected_size
+            if res.status_code in (200, 206) and content_type.startswith(expected_prefix) and size_ok:
+                return True
+            print(f"⚠️ URL ще не готовий ({attempt}/{attempts}): status={res.status_code}, "
+                  f"type={content_type or '-'}, length={length or '-'}")
+        except Exception as e:
+            print(f"⚠️ Перевірка URL ({attempt}/{attempts}) не вдалася: {e}")
+        if attempt < attempts:
+            time.sleep(2)
+    return False
+
+
+def _github_headers():
+    token = os.environ.get("GITHUB_TOKEN") or config.GITHUB_TOKEN
+    repo = os.environ.get("GITHUB_REPOSITORY") or config.GITHUB_REPOSITORY
+    branch = os.environ.get("GITHUB_STAGING_BRANCH") or config.GITHUB_STAGING_BRANCH
+    if not token or not repo:
+        raise RuntimeError("GitHub-staging недоступний: немає GITHUB_TOKEN/GITHUB_REPOSITORY")
+    return token, repo, branch, {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+
+
+def _github_api(method, repo, path, headers, **kwargs):
+    url = f"https://api.github.com/repos/{repo}/{path}"
+    res = requests.request(method, url, headers=headers, timeout=60, **kwargs)
+    if res.status_code not in (200, 201, 204):
+        raise RuntimeError(f"GitHub API {method} {path}: {res.status_code} {res.text[:200]}")
+    return res.json() if res.content else {}
+
+
+def upload_github_staging_batch(local_paths: list) -> list:
+    """Кладе всю групу Instagram одним комітом у технічну гілку.
+
+    Повертає список dict(url, provider, cleanup_ref, local_path, is_video).
+    Якщо будь-який крок до оновлення гілки впав, часткових файлів у гілці немає.
+    """
+    _, repo, branch, headers = _github_headers()
+    run_id = os.environ.get("GITHUB_RUN_ID") or config.GITHUB_RUN_ID
+    stamp = int(time.time())
+    items = []
+    tree_entries = []
+    for idx, local_path in enumerate(local_paths):
+        filename, is_video, mime_type = _media_kind(local_path)
+        ext = '.mp4' if is_video else '.jpg'
+        unique = f"post_{run_id}_{stamp}_{idx}_{uuid.uuid4().hex[:10]}{ext}"
+        repo_path = f".staging_posts/{unique}"
+        with open(local_path, 'rb') as f:
+            content = f.read()
+        blob = _github_api('POST', repo, 'git/blobs', headers, json={
+            'content': base64.b64encode(content).decode('ascii'), 'encoding': 'base64'})
+        tree_entries.append({'path': repo_path, 'mode': '100644', 'type': 'blob', 'sha': blob['sha']})
+        items.append({
+            'url': f"https://raw.githubusercontent.com/{repo}/{branch}/{repo_path}",
+            'provider': 'github', 'cleanup_ref': f"github:{repo_path}",
+            'local_path': local_path, 'is_video': is_video, 'mime_type': mime_type,
+            'size': len(content),
+        })
+
+    ref = _github_api('GET', repo, f'git/ref/heads/{branch}', headers)
+    base_commit_sha = ref['object']['sha']
+    base_commit = _github_api('GET', repo, f'git/commits/{base_commit_sha}', headers)
+    tree = _github_api('POST', repo, 'git/trees', headers, json={
+        'base_tree': base_commit['tree']['sha'], 'tree': tree_entries})
+    commit = _github_api('POST', repo, 'git/commits', headers, json={
+        'message': f'chore(staging): temp post media run {run_id}',
+        'tree': tree['sha'], 'parents': [base_commit_sha]})
+    _github_api('PATCH', repo, f'git/refs/heads/{branch}', headers,
+                json={'sha': commit['sha'], 'force': False})
+    print(f"✅ GitHub-staging: {len(items)} файл(ів) одним комітом у гілку {branch}.")
+    return items
+
+
+def cleanup_github_staging_batch(cleanup_refs: list):
+    """Видаляє staging-файли групи одним комітом; помилки лише логуються."""
+    paths = [str(r).split('github:', 1)[1] for r in cleanup_refs
+             if r and str(r).startswith('github:')]
+    if not paths:
+        return
+    try:
+        _, repo, branch, headers = _github_headers()
+        ref = _github_api('GET', repo, f'git/ref/heads/{branch}', headers)
+        base_commit_sha = ref['object']['sha']
+        base_commit = _github_api('GET', repo, f'git/commits/{base_commit_sha}', headers)
+        tree = _github_api('POST', repo, 'git/trees', headers, json={
+            'base_tree': base_commit['tree']['sha'],
+            'tree': [{'path': path, 'mode': '100644', 'type': 'blob', 'sha': None}
+                     for path in paths]})
+        commit = _github_api('POST', repo, 'git/commits', headers, json={
+            'message': 'chore(staging): cleanup temp post media',
+            'tree': tree['sha'], 'parents': [base_commit_sha]})
+        _github_api('PATCH', repo, f'git/refs/heads/{branch}', headers,
+                    json={'sha': commit['sha'], 'force': False})
+        print(f"🧹 GitHub-staging очищено: {len(paths)} файл(ів).")
+    except Exception as e:
+        print(f"⚠️ Не вдалося очистити GitHub-staging {paths}: {e}")
+
+
+def _upload_cloudinary(local_path, filename, is_video, mime_type):
+    cloud = os.environ.get("CLOUDINARY_CLOUD_NAME") or config.CLOUDINARY_CLOUD_NAME
+    api_key = os.environ.get("CLOUDINARY_API_KEY") or config.CLOUDINARY_API_KEY
+    api_secret = os.environ.get("CLOUDINARY_API_SECRET") or config.CLOUDINARY_API_SECRET
+    if not (cloud and api_key and api_secret):
+        return None
+    resource_type = 'video' if is_video else 'image'
+    public_id = f"mebli_posts/{int(time.time())}_{uuid.uuid4().hex[:10]}"
+    timestamp = int(time.time())
+    signature = hashlib.sha1(
+        f"public_id={public_id}&timestamp={timestamp}{api_secret}".encode()).hexdigest()
+    with open(local_path, 'rb') as f:
+        res = requests.post(
+            f"https://api.cloudinary.com/v1_1/{cloud}/{resource_type}/upload",
+            data={'api_key': api_key, 'timestamp': timestamp, 'public_id': public_id,
+                  'signature': signature},
+            files={'file': (filename, f, mime_type)}, timeout=120)
+    if res.status_code not in (200, 201):
+        raise RuntimeError(f"Cloudinary {res.status_code}: {res.text[:200]}")
+    data = res.json()
+    return {'url': data['secure_url'], 'provider': 'cloudinary',
+            'cleanup_ref': f"cloudinary:{resource_type}:{data['public_id']}"}
+
+
+def _upload_litterbox(local_path, filename, is_video, mime_type):
+    remote_filename = 'post.mp4' if is_video else 'post.jpg'
+    with open(local_path, 'rb') as f:
+        res = requests.post(
+            'https://litterbox.catbox.moe/resources/internals/api.php',
+            data={'reqtype': 'fileupload', 'time': '24h'},
+            files={'fileToUpload': (remote_filename, f, mime_type)},
+            headers={'User-Agent': 'Mozilla/5.0'}, timeout=60)
+    url = res.text.strip()
+    if res.status_code != 200 or not url.startswith('http'):
+        raise RuntimeError(f"Litterbox {res.status_code}: {res.text[:150]}")
+    return {'url': url, 'provider': 'litterbox', 'cleanup_ref': None}
+
+
+def _upload_imagekit(local_path, filename, is_video, mime_type):
+    if not config.IMAGEKIT_PRIVATE_KEY:
+        return None
+    with open(local_path, 'rb') as f:
+        res = requests.post(
+            'https://upload.imagekit.io/api/v1/files/upload',
+            auth=(config.IMAGEKIT_PRIVATE_KEY, ''),
+            files={'file': (filename, f, mime_type)},
+            data={'fileName': filename, 'useUniqueFileName': 'true'}, timeout=60)
+    if res.status_code not in (200, 201):
+        raise RuntimeError(f"ImageKit {res.status_code}: {res.text[:200]}")
+    data = res.json()
+    return {'url': data.get('url'), 'provider': 'imagekit',
+            'cleanup_ref': f"imagekit:{data.get('fileId')}"}
+
+
+def _upload_imgbb(local_path, filename, is_video, mime_type):
+    if is_video or not config.IMGBB_API_KEY:
+        return None
+    with open(local_path, 'rb') as f:
+        res = requests.post(
+            'https://api.imgbb.com/1/upload',
+            data={'key': config.IMGBB_API_KEY, 'expiration': 86400},
+            files={'image': (filename, f, mime_type)}, timeout=60)
+    data = res.json()
+    if not data.get('success'):
+        raise RuntimeError(f"ImgBB відмовив: {str(data)[:200]}")
+    return {'url': data['data']['url'], 'provider': 'imgbb', 'cleanup_ref': None}
+
+
+def cleanup_uploaded_media(uploaded: list):
+    """Очищає тимчасові файли всіх провайдерів; GitHub — одним комітом."""
+    github_refs = [x.get('cleanup_ref') for x in uploaded if x.get('provider') == 'github']
+    cleanup_github_staging_batch(github_refs)
+    for item in uploaded:
+        ref = item.get('cleanup_ref') or ''
+        try:
+            if item.get('provider') == 'imagekit' and ref.startswith('imagekit:'):
+                file_id = ref.split(':', 1)[1]
+                if file_id and config.IMAGEKIT_PRIVATE_KEY:
+                    requests.delete(f"https://api.imagekit.io/v1/files/{file_id}",
+                                    auth=(config.IMAGEKIT_PRIVATE_KEY, ''), timeout=15)
+                    print(f"🗑️ Тимчасовий файл видалено з ImageKit: {file_id}")
+            elif item.get('provider') == 'cloudinary' and ref.startswith('cloudinary:'):
+                _, resource_type, public_id = ref.split(':', 2)
+                cloud = os.environ.get("CLOUDINARY_CLOUD_NAME") or config.CLOUDINARY_CLOUD_NAME
+                api_key = os.environ.get("CLOUDINARY_API_KEY") or config.CLOUDINARY_API_KEY
+                api_secret = os.environ.get("CLOUDINARY_API_SECRET") or config.CLOUDINARY_API_SECRET
+                timestamp = int(time.time())
+                signature = hashlib.sha1(
+                    f"public_id={public_id}&timestamp={timestamp}{api_secret}".encode()).hexdigest()
+                requests.post(f"https://api.cloudinary.com/v1_1/{cloud}/{resource_type}/destroy",
+                              data={'api_key': api_key, 'timestamp': timestamp,
+                                    'public_id': public_id, 'signature': signature}, timeout=30)
+                print(f"🗑️ Тимчасовий файл видалено з Cloudinary: {public_id}")
+        except Exception as e:
+            print(f"⚠️ Не вдалося очистити тимчасовий файл {ref}: {e}")
+
+
+def upload_media_for_instagram(local_paths: list) -> list:
+    """Instagram: GitHub-staging основний; далі безкоштовні резерви.
+
+    Порядок резервів: Cloudinary (лише якщо налаштований) → Litterbox 24h →
+    ImageKit → ImgBB (фото). Drive download fallback прибрано: якщо всі шляхи
+    впали, функція кидає помилку, а головний скрипт гучно завершується sys.exit(1).
+    """
+    # 1) Основний шлях одним комітом.
+    try:
+        uploaded = upload_github_staging_batch(local_paths)
+        for item in uploaded:
+            if not verify_public_url(item['url'], item['size'], item['mime_type']):
+                cleanup_uploaded_media(uploaded)
+                raise RuntimeError(f"GitHub raw URL не віддає файл: {item['url']}")
+        return uploaded
+    except Exception as e:
+        print(f"⚠️ GitHub-staging недоступний, переходимо до безкоштовних резервів: {e}")
+
+    # 2) Резерви пофайлово; частково завантажені файли чистимо при загальній помилці.
+    uploaded = []
+    try:
+        for local_path in local_paths:
+            filename, is_video, mime_type = _media_kind(local_path)
+            size = os.path.getsize(local_path)
+            providers = [
+                ('cloudinary', _upload_cloudinary),
+                ('litterbox', _upload_litterbox),
+                ('imagekit', _upload_imagekit),
+                ('imgbb', _upload_imgbb),
+            ]
+            chosen = None
+            errors = []
+            for name, uploader in providers:
+                try:
+                    candidate = uploader(local_path, filename, is_video, mime_type)
+                    if not candidate:
+                        continue
+                    if verify_public_url(candidate['url'], size, mime_type):
+                        chosen = candidate
+                        print(f"✅ Резервний хостинг {name}: {candidate['url']}")
+                        break
+                    errors.append(f"{name}: URL не пройшов перевірку")
+                    cleanup_uploaded_media([candidate])
+                except Exception as e:
+                    errors.append(f"{name}: {e}")
+                    print(f"⚠️ Резерв {name} не спрацював для {filename}: {e}")
+            if not chosen:
+                raise RuntimeError(f"Жоден хостинг не прийняв {filename}: " + '; '.join(errors))
+            chosen.update({'local_path': local_path, 'is_video': is_video,
+                           'mime_type': mime_type, 'size': size})
+            uploaded.append(chosen)
+        return uploaded
+    except Exception:
+        cleanup_uploaded_media(uploaded)
+        raise
 
 
 def get_google_drive_direct_url(file_id, local_file_path=None):
-    """Каскадний завантажувач медіафайлів на зовнішні хостинги для Meta API (Litterbox -> ImageKit -> ImgBB)."""
-    if local_file_path and os.path.exists(local_file_path):
-        filename = os.path.basename(local_file_path)
-        is_video = filename.lower().endswith(('.mp4', '.mov', '.avi'))
-        mime_type = "video/mp4" if is_video else "image/jpeg"
-        remote_filename = "post.mp4" if is_video else "post.jpg"
-
-        # 1️⃣ Litterbox (1h)
-        print(f"☁️ Завантажуємо файл {filename} на Litterbox.moe (1h)...")
-        try:
-            headers = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)'}
-            with open(local_file_path, 'rb') as f:
-                res = requests.post(
-                    'https://litterbox.catbox.moe/resources/internals/api.php',
-                    data={'reqtype': 'fileupload', 'time': '1h'},
-                    files={'fileToUpload': (remote_filename, f, mime_type)},
-                    headers=headers,
-                    timeout=15
-                )
-                if res.status_code == 200 and res.text.strip().startswith('http'):
-                    direct_url = res.text.strip()
-                    print(f"🔗 Посилання від Litterbox: {direct_url}")
-                    time.sleep(3)  # Павза для реплікації CDN
-                    return direct_url, None
-                else:
-                    print(f"⚠️ Litterbox відмовив (Статус {res.status_code}): {res.text[:100]}")
-        except Exception as e:
-            print(f"⚠️ Помилка Litterbox: {e}. Пробуємо резервний ImageKit...")
-
-        # 2️⃣ ImageKit.io
-        if config.IMAGEKIT_PRIVATE_KEY:
-            print(f"☁️ Резерв: завантажуємо файл {filename} на ImageKit.io...")
-            try:
-                with open(local_file_path, 'rb') as f:
-                    res = requests.post(
-                        'https://upload.imagekit.io/api/v1/files/upload',
-                        auth=(config.IMAGEKIT_PRIVATE_KEY, ''),
-                        files={'file': (filename, f, mime_type)},
-                        data={'fileName': filename, 'useUniqueFileName': 'true'},
-                        timeout=40
-                    )
-                    if res.status_code in [200, 201]:
-                        res_data = res.json()
-                        print(f"🔗 Посилання від ImageKit: {res_data.get('url')}")
-                        return res_data.get('url'), res_data.get('fileId')
-            except Exception as e:
-                print(f"⚠️ Помилка ImageKit: {e}")
-
-        # 3️⃣ ImgBB
-        if config.IMGBB_API_KEY and mime_type == "image/jpeg":
-            print(f"☁️ Резерв: завантажуємо фото {filename} на ImgBB...")
-            try:
-                with open(local_file_path, 'rb') as f:
-                    img_bytes = f.read()
-                if img_bytes:
-                    res = requests.post(
-                        'https://api.imgbb.com/1/upload',
-                        data={'key': config.IMGBB_API_KEY, 'expiration': 86400},
-                        files={'image': (filename, img_bytes, mime_type)},
-                        timeout=25
-                    ).json()
-                    if res.get('success'):
-                        print(f"🔗 Посилання від ImgBB: {res['data']['url']}")
-                        return res['data']['url'], None
-            except Exception as e:
-                print(f"⚠️ Помилка ImgBB: {e}")
-
-    print(f"🚨 Аварійний режим для Google Drive ID: {file_id}")
-    return f"https://docs.google.com/uc?export=download&id={file_id}", None
+    """Сумісність зі старим викликом: один файл через новий Instagram-каскад."""
+    if not local_file_path or not os.path.exists(local_file_path):
+        raise RuntimeError(f"Немає локального файла для хостингу, Drive ID: {file_id}")
+    item = upload_media_for_instagram([local_file_path])[0]
+    return item['url'], item.get('cleanup_ref')
 
 
 def delete_from_imagekit(file_id: str):
-    """Видаляє тимчасовий медіафайл з ImageKit після закінчення публікації."""
-    if not file_id or not config.IMAGEKIT_PRIVATE_KEY:
+    """Сумісність: видаляє ImageKit/GitHub тимчасовий файл за старим ref."""
+    if not file_id:
         return
-    try:
-        requests.delete(f"https://api.imagekit.io/v1/files/{file_id}", auth=(config.IMAGEKIT_PRIVATE_KEY, ''), timeout=15)
-        print(f"🗑️ Файл {file_id} видалено з ImageKit.")
-    except Exception:
-        pass
+    if str(file_id).startswith('github:'):
+        cleanup_github_staging_batch([file_id])
+    elif str(file_id).startswith('imagekit:'):
+        cleanup_uploaded_media([{'provider': 'imagekit', 'cleanup_ref': file_id}])
+    else:
+        cleanup_uploaded_media([{'provider': 'imagekit', 'cleanup_ref': f'imagekit:{file_id}'}])
+
 
 def clean_generated_text(text: str, manufacturer: str, year: str) -> str:
     """Видаляє випадкові дублювання бренду та року в кінці згенерованого тексту."""
@@ -188,17 +417,92 @@ def clean_generated_text(text: str, manufacturer: str, year: str) -> str:
         
     return text
  
+def _fallback_caption(pref, category, date_str):
+    variants = pref.get('fallback_captions') or [pref['fallback_caption']]
+    idx = int(hashlib.sha256(f"{category}|{date_str}".encode()).hexdigest()[:8], 16) % len(variants)
+    return variants[idx]
+
+
+def _gemini_error_status(err) -> int | None:
+    for attr in ('code', 'status_code', 'status'):
+        value = getattr(err, attr, None)
+        if isinstance(value, int):
+            return value
+        if isinstance(value, str) and value.isdigit():
+            return int(value)
+    response = getattr(err, 'response', None)
+    value = getattr(response, 'status_code', None)
+    if isinstance(value, int):
+        return value
+    match = re.search(r'\b(400|401|403|404|408|429|500|502|503|504)\b', str(err))
+    return int(match.group(1)) if match else None
+
+
+def _valid_caption(text: str, lang_idx: int) -> bool:
+    if not text or not (10 <= len(text) <= 600):
+        return False
+    if '#' in text or text.lstrip().startswith(('"', "'", '«')):
+        return False
+    lowered = text.lower()
+    if lowered.startswith(('ось ', 'here is', 'here\'s', 'hier ist', 'caption:', 'підпис:')):
+        return False
+    has_cyrillic = bool(re.search(r'[А-Яа-яІіЇїЄєҐґ]', text))
+    if lang_idx == 0:
+        return has_cyrillic
+    return not has_cyrillic
+
+
+def _caption_contents(prompt, image_paths, max_images=2, max_side=768):
+    contents = [prompt]
+    for img_path in list(image_paths)[:max_images]:
+        if not os.path.exists(img_path):
+            continue
+        try:
+            with PILImage.open(img_path) as img:
+                img = img.convert('RGB')
+                img.thumbnail((max_side, max_side))
+                contents.append(img.copy())
+        except Exception as img_err:
+            print(f"⚠️ Не вдалося відкрити зображення {img_path}: {img_err}")
+    return contents
+
+
+def _gemini_config():
+    kwargs = {
+        'temperature': 0.7,
+        'automatic_function_calling': types.AutomaticFunctionCallingConfig(disable=True),
+    }
+    try:
+        retry_options = types.HttpRetryOptions(attempts=1)
+        kwargs['http_options'] = types.HttpOptions(
+            timeout=config.GEMINI_REQUEST_TIMEOUT_MS, retry_options=retry_options)
+    except Exception:
+        try:
+            kwargs['http_options'] = types.HttpOptions(timeout=config.GEMINI_REQUEST_TIMEOUT_MS)
+        except Exception:
+            pass
+    return types.GenerateContentConfig(**kwargs)
+
+
 def generate_multimodal_caption(image_paths, category, date_str, lang_idx):
-    """Генерує креативний підпис через новий SDK google-genai з динамічним вибором моделей та вимкненням AFC."""
+    """Генерує опис Gemini: легкі моделі першими, помилки класифікуються.
+
+    429/404 → наступна модель; 400 → один спрощений повтор і fallback;
+    401/403 → стоп каскаду; 5xx/таймаут → один повтор тієї ж моделі.
+    Публікація через Gemini не падає: у крайньому разі повертається fallback.
+    """
+    global LAST_CAPTION_MODEL, LAST_CAPTION_PROVIDER
+    LAST_CAPTION_MODEL = None
+    LAST_CAPTION_PROVIDER = None
     pref = config.LANG_CONFIG.get(lang_idx, config.LANG_CONFIG[0])
     gemini_key = os.environ.get("GEMINI_API_KEY") or config.GEMINI_API_KEY
     if not gemini_key:
+        LAST_CAPTION_PROVIDER = 'fallback-no-key'
         return pref["no_gemini_caption"]
 
     year = date_str.split(".")[2] if date_str and len(date_str.split(".")) == 3 else str(datetime.now().year)
     cat_lower = category.lower()
     real_manufacturer = category
-
     if "montage various" in cat_lower:
         real_manufacturer = "Професійний монтаж та збирання меблів" if lang_idx == 0 else "Professional furniture installation"
     elif "various" in cat_lower:
@@ -216,8 +520,6 @@ def generate_multimodal_caption(image_paths, category, date_str, lang_idx):
         1: "Write the text exclusively in ENGLISH. You may include 1-2 relevant emojis.",
         2: "Schreibe den Text ausschließlich auf DEUTSCH. Du darfst 1-2 passende Emojis hinzufügen."
     }
-
-    # Оригінальний промпт залишено без змін
     prompt = (
         f"Ти — досвідчений копірайтер із тонким почуттям гумору та експертний меблевий конструктор.\n"
         f"Подивись на ці зображення (або кадр з відео) і придумай один короткий, влучний та чіпляючий пост для соцмереж.\n\n"
@@ -235,82 +537,90 @@ def generate_multimodal_caption(image_paths, category, date_str, lang_idx):
         f"4. КРИТИЧНО: Не пиши жодних передмов чи післямов. Тільки готовий опис однією мовою."
     )
 
+    deadline = time.monotonic() + config.GEMINI_TOTAL_BUDGET_SECONDS
     try:
-        # Ініціалізація клієнта (автоматично використовує GEMINI_API_KEY)
         client = genai.Client(api_key=gemini_key)
-        contents = [prompt]
+        contents = _caption_contents(prompt, image_paths, max_images=2, max_side=768)
 
-        for img_path in image_paths:
-            if os.path.exists(img_path):
-                try:
-                    with PILImage.open(img_path) as img:
-                        if img.mode in ("RGBA", "P"):
-                            img = img.convert("RGB")
-                        img.thumbnail((1024, 1024))
-                        contents.append(img.copy())
-                except Exception as img_err:
-                    print(f"⚠️ Не вдалося відкрити зображення {img_path}: {img_err}")
-
-        # 🔍 Динамічний отримання списку актуальних моделей від Google API
-        models_to_try = []
+        # Явний порядок від легких до вищих; models.list() лише відсікає недоступні.
+        models_to_try = list(config.GEMINI_MODELS)
         try:
-            excluded_keywords = [
-                "image", "tts", "live", "transcribe", "translate", 
-                "audio", "veo", "lyria", "embedding", "robotics", "omni"
-            ]
+            available = set()
             for m in client.models.list():
-                model_name = m.name.replace("models/", "")
-                model_name_lower = model_name.lower()
-                
-                supported_actions = getattr(m, 'supported_actions', [])
-                if "generateContent" in supported_actions or not supported_actions:
-                    if "flash" in model_name_lower and not any(kw in model_name_lower for kw in excluded_keywords):
-                        models_to_try.append(model_name)
-
-            models_to_try.sort(reverse=True)
+                name = str(getattr(m, 'name', '')).replace('models/', '')
+                actions = getattr(m, 'supported_actions', []) or []
+                if name and ('generateContent' in actions or not actions):
+                    available.add(name)
+            if available:
+                models_to_try = [m for m in models_to_try if m in available]
         except Exception as list_err:
-            print(f"⚠️ Помилка зчитування переліку моделей: {list_err}")
-
-        # Резервний перелік якщо динамічний списока порожній
+            print(f"⚠️ Не вдалося звірити список моделей Gemini: {list_err}")
         if not models_to_try:
-            models_to_try = [
-                "gemini-3.8-flash",
-                "gemini-3.7-flash",
-                "gemini-3.6-flash",
-                "gemini-3.5-flash",
-                "gemini-3.5-flash-lite",
-                "gemini-3.1-flash-lite",
-                "gemini-2.5-flash",
-                "gemini-2.5-flash-lite"
-            ]
+            print("⚠️ Жодна модель з явного списку Gemini недоступна цьому ключу.")
+            LAST_CAPTION_PROVIDER = 'fallback-no-model'
+            return _fallback_caption(pref, category, date_str)
 
-        # Конфігурація із суворим вимкненням Automatic Function Calling
-        gen_config = types.GenerateContentConfig(
-            temperature=0.7,
-            automatic_function_calling=types.AutomaticFunctionCallingConfig(
-                disable=True
-            )
-        )
+        gen_config = _gemini_config()
+        invalid_answers = 0
+        for model_id in models_to_try[:6]:
+            attempt = 0
+            simplified_400 = False
+            while attempt < 2:
+                if time.monotonic() >= deadline:
+                    print("⚠️ Бюджет часу генерації Gemini вичерпано.")
+                    LAST_CAPTION_PROVIDER = 'fallback-timeout'
+                    return _fallback_caption(pref, category, date_str)
+                attempt += 1
+                started = time.monotonic()
+                try:
+                    print(f"🚀 Gemini: модель {model_id}, спроба {attempt}...")
+                    response = client.models.generate_content(
+                        model=model_id, contents=contents, config=gen_config)
+                    elapsed = time.monotonic() - started
+                    text = clean_generated_text(
+                        (getattr(response, 'text', '') or '').strip(), real_manufacturer, year)
+                    if _valid_caption(text, lang_idx):
+                        LAST_CAPTION_MODEL = model_id
+                        LAST_CAPTION_PROVIDER = 'gemini'
+                        print(f"✅ Gemini: опис дала модель {model_id} за {elapsed:.1f} c.")
+                        return text
+                    invalid_answers += 1
+                    print(f"⚠️ Gemini: модель {model_id} дала порожню/невалідну відповідь "
+                          f"за {elapsed:.1f} c.")
+                    if invalid_answers >= 2:
+                        LAST_CAPTION_PROVIDER = 'fallback-invalid'
+                        return _fallback_caption(pref, category, date_str)
+                    break
+                except Exception as model_err:
+                    elapsed = time.monotonic() - started
+                    status = _gemini_error_status(model_err)
+                    print(f"⚠️ Gemini: модель {model_id}, статус {status or 'невідомий'}, "
+                          f"{elapsed:.1f} c: {model_err}")
+                    if status in (401, 403):
+                        print("🚨 Gemini: проблема ключа/доступу, каскад зупинено.")
+                        LAST_CAPTION_PROVIDER = 'fallback-auth'
+                        return _fallback_caption(pref, category, date_str)
+                    if status == 400:
+                        if not simplified_400 and attempt == 1:
+                            simplified_400 = True
+                            contents = _caption_contents(prompt, image_paths, max_images=1, max_side=512)
+                            print("↩️ Gemini: повторюємо один раз зі спрощеним входом.")
+                            continue
+                        LAST_CAPTION_PROVIDER = 'fallback-bad-request'
+                        return _fallback_caption(pref, category, date_str)
+                    if status in (429, 404):
+                        break
+                    if status in (408, 500, 502, 503, 504) or status is None:
+                        if attempt == 1:
+                            time.sleep(2 + random.random() * 3)
+                            continue
+                        break
+                    break
 
-        for model_id in models_to_try:
-            print(f"🚀 Генерація підпису через модель {model_id}...")
-            try:
-                response = client.models.generate_content(
-                    model=model_id,
-                    contents=contents,
-                    config=gen_config
-                )
-                if response and response.text:
-                    cleaned_text = clean_generated_text(response.text.strip(), real_manufacturer, year)
-                    return cleaned_text
-                print(f"⚠️ Модель {model_id} повернула порожню відповідь.")
-            except Exception as model_err:
-                print(f"⚠️ Помилка моделі {model_id}: {model_err}")
-                continue
-
-        print("⚠️️ Жодна з моделей Gemini не дала результату. Використовуємо дефолтний підпис.")
-        return pref["fallback_caption"]
-
+        print("⚠️ Жодна модель Gemini не дала валідного опису. Використовуємо fallback.")
+        LAST_CAPTION_PROVIDER = 'fallback-all-models'
+        return _fallback_caption(pref, category, date_str)
     except Exception as e:
-        print(f"⚠️ Критична помилка виконання ШІ: {e}")
-        return pref["fallback_caption"]
+        print(f"⚠️ Критична помилка Gemini: {e}")
+        LAST_CAPTION_PROVIDER = 'fallback-error'
+        return _fallback_caption(pref, category, date_str)

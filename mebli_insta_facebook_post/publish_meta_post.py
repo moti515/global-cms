@@ -16,7 +16,7 @@
 
  2. service_manager_meta_post.py (ЗОВНІШНІ СЕРВІСИ ТА ШІ)
     - Взаємодіє з Google Drive (скачування) та Google Sheets (читання/запис лічильників і мов).
-    - Завантажує тимчасові файли на хостинги Litterbox (1h) / ImageKit / ImgBB.
+    - Для Instagram кладе тимчасові файли в GitHub-staging, резерви — безкоштовні хостинги.
     - Генерує креативні підписи через новий офіційний SDK google-genai (Gemini AI).
 
  3. media_processor_meta_post.py (ОБРОБКА МЕДІА ТА ФОРМАТУВАННЯ)
@@ -55,21 +55,29 @@ def sanitize_filename(filename: str) -> str:
     return f"{sanitized_name}{ext.lower()}"
 
 
+def graph_url(path: str, video: bool = False) -> str:
+    host = "graph-video.facebook.com" if video else "graph.facebook.com"
+    return f"https://{host}/{config.GRAPH_API_VERSION}/{path}"
+
+
 def wait_for_meta_container(container_id: str, access_token: str) -> bool:
-    """Очікує завершення асинхронної обробки відео/медіа контейнера в Meta API."""
-    check_url = f"https://graph.facebook.com/v19.0/{container_id}"
+    """Очікує завершення обробки контейнера Instagram у Meta."""
+    check_url = graph_url(container_id)
     params = {"fields": "status_code,status", "access_token": access_token}
     for _ in range(30):
         try:
             r = requests.get(check_url, params=params, timeout=15).json()
+            if "error" in r:
+                print(f"❌ Помилка перевірки контейнера Meta: {r['error']}")
+                return False
             status = r.get("status_code", "").upper()
             if status == "FINISHED":
                 print("✅ Контейнер успішно скомпіровано Meta.")
                 return True
-            elif status == "ERROR":
+            if status == "ERROR":
                 print(f"❌ Помилка обробки контейнера Meta: {r.get('status')}")
                 return False
-            print(f"⏳ Очікування готовності контейнера... Статус: {status}")
+            print(f"⏳ Очікування готовності контейнера... Статус: {status or 'IN_PROGRESS'}")
         except Exception as e:
             print(f"⚠️ Помилка перевірки статусу: {e}")
         time.sleep(10)
@@ -77,7 +85,7 @@ def wait_for_meta_container(container_id: str, access_token: str) -> bool:
 
 
 def clean_up_local_files(files: list):
-    """Видаляє всі тимчасові файли на диску хоста без повторів."""
+    """Видаляє тимчасові локальні файли без повторів."""
     for f in set(files):
         if f and os.path.exists(f):
             try:
@@ -86,140 +94,172 @@ def clean_up_local_files(files: list):
                 pass
 
 
-def publish_to_facebook(cloud_urls: list, full_caption: str, has_video: bool, local_files: list) -> dict:
-    """Публікує одиничне відео або альбоми фото у Facebook Page Feed."""
-    if has_video:
-        print("🎬 Публікація відео-поста у Facebook...")
-        fb_url = f"https://graph.facebook.com/v19.0/{config.FB_PAGE_ID}/videos"
-        payload = {"file_url": cloud_urls[0], "description": full_caption, "access_token": config.META_ACCESS_TOKEN}
-        return requests.post(fb_url, data=payload, timeout=60).json()
-
-    print(f"🖼️ Публікація фото-альбому ({len(cloud_urls)} шт.) у Facebook...")
-    attached_media = []
-    for url in cloud_urls:
-        photo_id = None
-        for attempt in range(3):
-            try:
-                photo_res = requests.post(
-                    f"https://graph.facebook.com/v19.0/{config.FB_PAGE_ID}/photos",
-                    data={
-                        "url": url,
-                        "published": "false",
-                        "access_token": config.META_ACCESS_TOKEN
-                    },
-                    timeout=60
+def _facebook_upload_photo(local_path: str) -> str | None:
+    """Бінарно завантажує неопубліковане фото напряму у Facebook."""
+    for attempt in range(3):
+        try:
+            with open(local_path, 'rb') as f:
+                res = requests.post(
+                    graph_url(f"{config.FB_PAGE_ID}/photos"),
+                    data={"published": "false", "access_token": config.META_ACCESS_TOKEN},
+                    files={"source": (os.path.basename(local_path), f, "image/jpeg")},
+                    timeout=120,
                 ).json()
-
-                if "id" in photo_res:
-                    photo_id = photo_res["id"]
-                    break
-                print(f"⚠️ Спроба {attempt + 1}/3 невдала для фото. Meta API: {photo_res}")
-            except requests.exceptions.RequestException as req_err:
-                print(f"⚠️ Помилка мережі/таймаут на спробі {attempt + 1}/3: {req_err}")
-
+            if "id" in res:
+                return res["id"]
+            print(f"⚠️ Спроба {attempt + 1}/3 завантаження фото Facebook невдала: {res}")
+        except requests.exceptions.RequestException as e:
+            print(f"⚠️ Мережева помилка фото Facebook, спроба {attempt + 1}/3: {e}")
+        if attempt < 2:
             time.sleep(5)
+    return None
 
+
+def _facebook_upload_video_resumable(local_path: str, full_caption: str) -> dict:
+    """Публікує одне відео у Facebook прямим resumable upload, без хостингу."""
+    endpoint = graph_url(f"{config.FB_PAGE_ID}/videos", video=True)
+    file_size = os.path.getsize(local_path)
+    start = requests.post(endpoint, data={
+        "upload_phase": "start", "file_size": file_size,
+        "access_token": config.META_ACCESS_TOKEN,
+    }, timeout=60).json()
+    if "upload_session_id" not in start or "video_id" not in start:
+        return {"error": {"message": f"Не вдалося почати resumable upload Facebook: {start}"}}
+
+    session_id = start["upload_session_id"]
+    video_id = start["video_id"]
+    start_offset = int(start.get("start_offset", 0))
+    end_offset = int(start.get("end_offset", min(file_size, 4 * 1024 * 1024)))
+    with open(local_path, 'rb') as f:
+        while start_offset < file_size:
+            if end_offset <= start_offset:
+                end_offset = min(file_size, start_offset + 4 * 1024 * 1024)
+            f.seek(start_offset)
+            chunk = f.read(end_offset - start_offset)
+            if not chunk:
+                return {"error": {"message": "Порожній chunk під час resumable upload Facebook"}}
+            transfer = requests.post(endpoint, data={
+                "upload_phase": "transfer", "upload_session_id": session_id,
+                "start_offset": start_offset, "access_token": config.META_ACCESS_TOKEN,
+            }, files={"video_file_chunk": (os.path.basename(local_path), chunk, "video/mp4")},
+                timeout=180).json()
+            if "error" in transfer:
+                return transfer
+            new_start = int(transfer.get("start_offset", end_offset))
+            new_end = int(transfer.get("end_offset", min(file_size, new_start + 4 * 1024 * 1024)))
+            if new_start <= start_offset and new_start < file_size:
+                return {"error": {"message": f"Facebook resumable upload не просунувся: {transfer}"}}
+            start_offset, end_offset = new_start, new_end
+
+    finish = requests.post(endpoint, data={
+        "upload_phase": "finish", "upload_session_id": session_id,
+        "description": full_caption, "access_token": config.META_ACCESS_TOKEN,
+    }, timeout=120).json()
+    if finish.get("success") or "id" in finish or "post_id" in finish:
+        return {"id": finish.get("id", video_id), "post_id": finish.get("post_id", video_id),
+                "success": True}
+    return finish
+
+
+def publish_to_facebook(media_items: list, full_caption: str) -> dict:
+    """Facebook без стороннього хостингу: фото бінарно, одне відео resumable.
+
+    Змішана група фото+відео або кілька відео не публікуються частково:
+    головний потік відхиляє таку групу гучно ще до публікації.
+    """
+    videos = [x for x in media_items if x["is_video"]]
+    photos = [x for x in media_items if not x["is_video"]]
+    if videos and photos:
+        print("❌ Facebook не підтримує один feed-пост зі змішаними фото й відео в цій системі.")
+        sys.exit(1)
+    if len(videos) > 1:
+        print("❌ Facebook: у групі більше одного відео; часткова публікація заборонена.")
+        sys.exit(1)
+    if videos:
+        print("🎬 Пряма resumable публікація відео у Facebook...")
+        return _facebook_upload_video_resumable(videos[0]["local_path"], full_caption)
+
+    print(f"🖼️ Пряме бінарне завантаження фото у Facebook ({len(photos)} шт.)...")
+    attached_media = []
+    for item in photos:
+        photo_id = _facebook_upload_photo(item["local_path"])
         if not photo_id:
-            print(f"❌ Не вдалося завантажити під-елемент photo після 3 спроб: {url}")
-            clean_up_local_files(local_files)
+            print(f"❌ Не вдалося завантажити фото Facebook: {item['local_path']}")
             sys.exit(1)
+        attached_media.append(photo_id)
 
-        attached_media.append({"media_fbid": photo_id})
+    payload = {"message": full_caption, "access_token": config.META_ACCESS_TOKEN}
+    for idx, photo_id in enumerate(attached_media):
+        payload[f"attached_media[{idx}]"] = json.dumps({"media_fbid": photo_id})
+    return requests.post(graph_url(f"{config.FB_PAGE_ID}/feed"), data=payload, timeout=60).json()
 
-    fb_url = f"https://graph.facebook.com/v19.0/{config.FB_PAGE_ID}/feed"
-    payload = {"message": full_caption, "attached_media": json.dumps(attached_media), "access_token": config.META_ACCESS_TOKEN}
-    return requests.post(fb_url, data=payload, timeout=30).json()
+
+def _create_ig_container(payload: dict, label: str) -> str | None:
+    for attempt in range(3):
+        try:
+            res = requests.post(graph_url(f"{config.IG_USER_ID}/media"),
+                                data=payload, timeout=60).json()
+        except requests.exceptions.RequestException as e:
+            print(f"⚠️ Мережева помилка контейнера {label}, спроба {attempt + 1}/3: {e}")
+            res = {}
+        if "id" in res:
+            return res["id"]
+        print(f"⚠️ Спроба {attempt + 1}/3 створення контейнера {label} невдала: {res}")
+        if attempt < 2:
+            time.sleep(5)
+    return None
 
 
-def publish_to_instagram(uploaded_media: list, full_caption: str, local_files: list) -> dict:
-    """Публікує карусель, Reels або одиничне фото в Instagram Feed."""
-    cloud_urls = [m["url"] for m in uploaded_media]
-
+def publish_to_instagram(uploaded_media: list, full_caption: str) -> dict:
+    """Публікує карусель, Reels або одне фото в Instagram."""
     if len(uploaded_media) > 1:
         print(f"🗂️ Створення каруселі Instagram з {len(uploaded_media)} елементів...")
         container_ids = []
         for item in uploaded_media:
-            url, is_vid = item["url"], item["is_video"]
-            param_type = "video_url" if is_vid else "image_url"
-            payload = {param_type: url, "is_carousel_item": "true", "access_token": config.META_ACCESS_TOKEN}
-            if is_vid:
+            payload = {
+                "video_url" if item["is_video"] else "image_url": item["url"],
+                "is_carousel_item": "true",
+                "access_token": config.META_ACCESS_TOKEN,
+            }
+            if item["is_video"]:
                 payload["media_type"] = "VIDEO"
-
-            item_id = None
-            for attempt in range(3):
-                item_res = requests.post(f"https://graph.facebook.com/v19.0/{config.IG_USER_ID}/media", data=payload, timeout=30).json()
-                if "id" in item_res:
-                    item_id = item_res["id"]
-                    break
-                print(f"⚠️ Спроба {attempt + 1}/3 створення елемента каруселі невдала: {item_res}")
-                time.sleep(5)
-
-            if not item_id:
-                print(f"❌ Помилка створення контейнера каруселі після спроб: {url}")
-                clean_up_local_files(local_files)
+            item_id = _create_ig_container(payload, "елемента каруселі")
+            if not item_id or not wait_for_meta_container(item_id, config.META_ACCESS_TOKEN):
+                print(f"❌ Контейнер каруселі не готовий: {item['url']}")
                 sys.exit(1)
-
-            if is_vid and not wait_for_meta_container(item_id, config.META_ACCESS_TOKEN):
-                print(f"❌ Відео-контейнер {item_id} зафейлився.")
-                clean_up_local_files(local_files)
-                sys.exit(1)
-
             container_ids.append(item_id)
-
-        carousel_payload = {
-            "media_type": "CAROUSEL",
-            "children": json.dumps(container_ids),
-            "caption": full_caption,
-            "access_token": config.META_ACCESS_TOKEN
-        }
-        res = requests.post(f"https://graph.facebook.com/v19.0/{config.IG_USER_ID}/media", data=carousel_payload, timeout=30).json()
-
+        creation_id = _create_ig_container({
+            "media_type": "CAROUSEL", "children": ",".join(container_ids),
+            "caption": full_caption, "access_token": config.META_ACCESS_TOKEN,
+        }, "каруселі")
     else:
-        print("🎬 Створення одиничного контейнера в Instagram...")
-        is_vid = uploaded_media[0]["is_video"]
-        param_type = "video_url" if is_vid else "image_url"
-        payload = {param_type: cloud_urls[0], "caption": full_caption, "access_token": config.META_ACCESS_TOKEN}
-
-        if is_vid:
+        item = uploaded_media[0]
+        payload = {
+            "video_url" if item["is_video"] else "image_url": item["url"],
+            "caption": full_caption, "access_token": config.META_ACCESS_TOKEN,
+        }
+        if item["is_video"]:
             payload["media_type"] = "REELS"
             payload["share_to_feed"] = "true"
+        creation_id = _create_ig_container(payload, "одиничного поста")
 
-        res = None
-        for attempt in range(3):
-            res = requests.post(f"https://graph.facebook.com/v19.0/{config.IG_USER_ID}/media", data=payload, timeout=30).json()
-            if res and "id" in res:
-                break
-            print(f"⚠️ Спроба {attempt + 1}/3 створення одиничного контейнера невдала: {res}")
-            time.sleep(5)
+    if not creation_id or not wait_for_meta_container(creation_id, config.META_ACCESS_TOKEN):
+        print("❌ Контейнер Instagram не готовий до публікації.")
+        sys.exit(1)
 
-        if not res or "id" not in res:
-            print(f"❌ КРИТИЧНА ПОМИЛКА: Не вдалося створити контейнер в Instagram: {res}")
-            clean_up_local_files(local_files)
-            sys.exit(1)
-
-        if is_vid and not wait_for_meta_container(res["id"], config.META_ACCESS_TOKEN):
-            print("❌ Одиничний відео-контейнер зафейлився.")
-            clean_up_local_files(local_files)
-            sys.exit(1)
-
-    # Публікація створеного контейнера
-    if res and "id" in res:
-        creation_id = res["id"]
-        print("🚀 Фінальна публікація контейнера в Instagram...")
-        for attempt in range(6):
-            pub_res = requests.post(f"https://graph.facebook.com/v19.0/{config.IG_USER_ID}/media_publish", data={
-                "creation_id": creation_id, "access_token": config.META_ACCESS_TOKEN
-            }, timeout=30).json()
-
-            if "error" in pub_res:
-                err = pub_res["error"]
-                if err.get("error_subcode") == 2207027 or err.get("code") == 9007:
-                    print(f"⏳ Сервери Meta зайняті (Спроба {attempt + 1}/6). Чекаємо 10 сек...")
-                    time.sleep(10)
-                    continue
-            return pub_res
-
-    return res
+    print("🚀 Фінальна публікація контейнера в Instagram...")
+    for attempt in range(6):
+        pub_res = requests.post(graph_url(f"{config.IG_USER_ID}/media_publish"), data={
+            "creation_id": creation_id, "access_token": config.META_ACCESS_TOKEN,
+        }, timeout=60).json()
+        if "error" in pub_res:
+            err = pub_res["error"]
+            if err.get("error_subcode") in (2207027, 2207006) or err.get("code") == 9007:
+                print(f"⏳ Meta ще обробляє контейнер, спроба {attempt + 1}/6...")
+                time.sleep(10)
+                continue
+        return pub_res
+    return {"error": {"message": "Вичерпано спроби media_publish Instagram"}}
 
 
 def main():
@@ -294,96 +334,116 @@ def main():
             print(f"❌ КРИТИЧНА ПОМИЛКА: Файл '{f_name}' має непідтримуваний формат!")
             sys.exit(1)
 
-    os.makedirs('temp_mebli', exist_ok=True)
-    local_files, uploaded_media, ik_ids, ai_analysis_images = [], [], [], []
-    has_video = False
-
-    # Завантаження та єдина обробка медіа
-    for item in selected_group_items:
-        f_id, f_name = item["data"][0], item["data"][1]
-        safe_local_name = sanitize_filename(f"{f_id[:8]}_{f_name}")
-        local_path = os.path.join('temp_mebli', safe_local_name)
-
-        print(f"📥 Завантаження з Drive: {f_name} -> {safe_local_name}...")
-        try:
-            service_manager.download_file_from_drive(drive, f_id, local_path)
-        except Exception as e:
-            print(f"❌ КРИТИЧНА ПОМИЛКА скачування '{f_name}': {e}")
-            clean_up_local_files(local_files)
-            sys.exit(1)
-
-        local_files.append(local_path)
-        mime_type = "video/mp4" if safe_local_name.lower().endswith(('.mp4', '.mov', '.avi')) else "image/jpeg"
-        is_current_video = (mime_type == "video/mp4")
-        if is_current_video:
-            has_video = True
-
-        # Уніфікована обробка через media_processor (конвертація HEIC/PNG/WEBP, нормалізація, чорні поля)
-        optimized_path = media_processor.optimize_media_geometry(local_path, safe_local_name, mime_type)
-        if optimized_path != local_path:
-            local_files.append(optimized_path)
-
-        if is_current_video:
-            frame_path = os.path.join('temp_mebli', f"frame_{f_id}.jpg")
-            extracted_frame = media_processor.extract_video_frame(optimized_path, frame_path)
-            if extracted_frame and os.path.exists(extracted_frame):
-                ai_analysis_images.append(extracted_frame)
-                local_files.append(extracted_frame)
-        else:
-            ai_analysis_images.append(optimized_path)
-
-        # Завантаження на зовнішні сервери
-        try:
-            pub_url, ik_id = service_manager.get_google_drive_direct_url(f_id, local_file_path=optimized_path)
-            if not pub_url:
-                raise ValueError("Порожній URL публікації.")
-            uploaded_media.append({"url": pub_url, "is_video": is_current_video})
-            if ik_id:
-                ik_ids.append(ik_id)
-        except Exception as e:
-            print(f"❌ КРИТИЧНА ПОМИЛКА генерування посилання '{f_name}': {e}")
-            clean_up_local_files(local_files)
-            sys.exit(1)
-
-    # Генерація підпису
-    header_text = media_processor.get_manufacturer_header(category_name, target_date, lang_idx, mode, target_loc)
-    ai_text = service_manager.generate_multimodal_caption(ai_analysis_images, category_name, target_date, lang_idx)
-    full_caption = f"{lang_flag} {header_text}{ai_text}"
-
-    # Перевірка ENV ключів
+    # Facebook не вміє один feed-пост зі змішаними фото+відео через attached_media.
+    # Така група має впасти гучно до будь-якої публікації, а не втратити файли мовчки.
+    group_is_video = [item["data"][1].lower().endswith(('.mp4', '.mov', '.avi'))
+                      for item in selected_group_items]
+    if mode == "fb_post" and any(group_is_video) and not all(group_is_video):
+        print("❌ КРИТИЧНА ПОМИЛКА: змішана група фото+відео для Facebook. "
+              "Групу не пропускаємо; потрібен ручний розбір реєстру/групи.")
+        sys.exit(1)
+    if mode == "fb_post" and sum(group_is_video) > 1:
+        print("❌ КРИТИЧНА ПОМИЛКА: у Facebook-групі більше одного відео. "
+              "Групу не пропускаємо; потрібен ручний розбір реєстру/групи.")
+        sys.exit(1)
     if mode == "fb_post" and not config.FB_PAGE_ID:
         print("❌ Відсутній FB_PAGE_ID!")
-        clean_up_local_files(local_files)
         sys.exit(1)
     if mode == "ig_post" and not config.IG_USER_ID:
         print("❌ Відсутній IG_USER_ID!")
-        clean_up_local_files(local_files)
         sys.exit(1)
 
-    # Виклик потрібної платформи
-    if mode == "fb_post":
-        res = publish_to_facebook([m["url"] for m in uploaded_media], full_caption, has_video, local_files)
-    else:
-        res = publish_to_instagram(uploaded_media, full_caption, local_files)
+    os.makedirs('temp_mebli', exist_ok=True)
+    local_files, media_items, uploaded_media, ai_analysis_images = [], [], [], []
+    result_summary = {
+        "mode": mode, "group": category_name, "date": target_date,
+        "lang": lang_value, "files": len(selected_group_items),
+        "provider": "facebook-direct" if mode == "fb_post" else "pending",
+        "gemini_model": None, "post_id": None, "status": "started",
+    }
+    try:
+        for item in selected_group_items:
+            f_id, f_name = item["data"][0], item["data"][1]
+            safe_local_name = sanitize_filename(f"{f_id[:8]}_{f_name}")
+            local_path = os.path.join('temp_mebli', safe_local_name)
+            print(f"📥 Завантаження з Drive: {f_name} -> {safe_local_name}...")
+            try:
+                service_manager.download_file_from_drive(drive, f_id, local_path)
+            except Exception as e:
+                print(f"❌ КРИТИЧНА ПОМИЛКА скачування '{f_name}': {e}")
+                sys.exit(1)
+            local_files.append(local_path)
+            is_video = safe_local_name.lower().endswith(('.mp4', '.mov', '.avi'))
+            mime_type = "video/mp4" if is_video else "image/jpeg"
+            try:
+                optimized_path = media_processor.optimize_media_geometry(
+                    local_path, safe_local_name, mime_type)
+            except Exception as e:
+                print(f"❌ КРИТИЧНА ПОМИЛКА обробки медіа '{f_name}': {e}")
+                sys.exit(1)
+            if optimized_path != local_path:
+                local_files.append(optimized_path)
+            media_items.append({
+                "local_path": optimized_path, "is_video": is_video,
+                "mime_type": mime_type, "source_name": f_name,
+            })
+            if is_video:
+                frame_path = os.path.join('temp_mebli', f"frame_{f_id}.jpg")
+                extracted = media_processor.extract_video_frame(optimized_path, frame_path)
+                if extracted and os.path.exists(extracted):
+                    ai_analysis_images.append(extracted)
+                    local_files.append(extracted)
+            else:
+                ai_analysis_images.append(optimized_path)
 
-    # Фіналізація та оновлення даних
-    if res and ("id" in res or "post_id" in res):
-        print(f"✅ Успішно опубліковано! ID: {res.get('id', res.get('post_id'))}")
-        service_manager.update_sheets_registry_and_lang(
-            sheets, selected_group_items, current_tab, col_letter, target_lang_cell, next_lang_value
-        )
-        if ik_ids:
-            print("🧹 Очищення тимчасового сховища ImageKit...")
-            for ik_id in ik_ids:
-                service_manager.delete_from_imagekit(ik_id)
-    else:
-        print(f"❌ КРИТИЧНА ПОМИЛКА Meta API: {res}")
+        # Опис генеруємо до тимчасового хостингу, щоб TTL URL не згорав.
+        header_text = media_processor.get_manufacturer_header(
+            category_name, target_date, lang_idx, mode, target_loc)
+        ai_text = service_manager.generate_multimodal_caption(
+            ai_analysis_images, category_name, target_date, lang_idx)
+        result_summary["gemini_model"] = (
+            service_manager.LAST_CAPTION_MODEL or service_manager.LAST_CAPTION_PROVIDER)
+        full_caption = f"{lang_flag} {header_text}{ai_text}"
+
+        if mode == "fb_post":
+            res = publish_to_facebook(media_items, full_caption)
+        else:
+            try:
+                uploaded_media = service_manager.upload_media_for_instagram(
+                    [x["local_path"] for x in media_items])
+            except Exception as e:
+                print(f"❌ КРИТИЧНА ПОМИЛКА тимчасового хостингу Instagram: {e}")
+                sys.exit(1)
+            result_summary["provider"] = ",".join(
+                sorted({x.get("provider", "unknown") for x in uploaded_media}))
+            res = publish_to_instagram(uploaded_media, full_caption)
+
+        if res and ("id" in res or "post_id" in res):
+            post_id = res.get('post_id', res.get('id'))
+            result_summary["post_id"] = post_id
+            print(f"✅ Успішно опубліковано! ID: {post_id}")
+            try:
+                service_manager.update_sheets_registry_and_lang(
+                    sheets, selected_group_items, current_tab, col_letter,
+                    target_lang_cell, next_lang_value)
+            except Exception as e:
+                # Без нової колонки post_id у реєстрі повна ідемпотентність неможлива.
+                # Падіння тут навмисне гучне: пост уже є, лічильники треба звірити вручну.
+                result_summary["status"] = "published-registry-update-failed"
+                print(f"❌ КРИТИЧНА ПОМИЛКА реєстру після публікації post_id={post_id}: {e}")
+                sys.exit(1)
+            result_summary["status"] = "published"
+        else:
+            result_summary["status"] = "meta-error"
+            print(f"❌ КРИТИЧНА ПОМИЛКА Meta API: {res}")
+            sys.exit(1)
+    finally:
+        if uploaded_media:
+            service_manager.cleanup_uploaded_media(uploaded_media)
         clean_up_local_files(local_files)
-        sys.exit(1)
+        print("RESULT " + json.dumps(result_summary, ensure_ascii=False, sort_keys=True))
 
-    clean_up_local_files(local_files)
     print("🎯 Скрипт успішно завершив роботу.")
-
 
 if __name__ == "__main__":
     main()
