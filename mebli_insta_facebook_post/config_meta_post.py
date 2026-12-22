@@ -71,6 +71,14 @@ GEMINI_FALLBACK_MODELS = GEMINI_MODELS
 GEMINI_MAX_MODEL_ATTEMPTS = 6
 GEMINI_REQUEST_TIMEOUT_MS = 25_000
 GEMINI_TOTAL_BUDGET_SECONDS = 90
+# Пам'ять про проблемні моделі між запусками: маленький JSON у тому самому
+# Actions cache, що й processed-media (prune медіа-кешу чужі файли не чіпає).
+# models.list() може повертати модель, яка вже недоступна акаунту (404
+# "no longer available"), тому таку модель не смикаємо на кожному запуску.
+GEMINI_MODEL_HEALTH_FILENAME = "gemini-model-health.json"
+GEMINI_COOLDOWN_NOT_FOUND_SECONDS = 30 * 24 * 3600   # 404: модель мертва
+GEMINI_COOLDOWN_QUOTA_SECONDS = 6 * 3600             # 429: ліміт/квота
+GEMINI_COOLDOWN_TRANSIENT_SECONDS = 3600             # 408/5xx: тимчасовий збій
 
 # 📊 КОНФІГУРАЦІЯ ТАБЛИЦЬ
 SPREADSHEET_ID = '1dPObaOYc2C_NuDfgaFXMM9KByjGAVrIiOsiOuY6c6v0'

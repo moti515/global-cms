@@ -485,6 +485,139 @@ def _gemini_error_status(err) -> int | None:
     return int(match.group(1)) if match else None
 
 
+def _gemini_error_reason(err, status=None) -> str:
+    """Коротка причина помилки одним рядком, без повного JSON у лозі."""
+    text = ' '.join(str(err).split())
+    match = re.search(r"""['"]message['"]\s*:\s*['"](.+?)['"](?:\s*[,}])""", text)
+    if match:
+        text = match.group(1)
+    text = re.sub(r'^\d{3}\s+[A-Z_]+\.?\s*', '', text).strip()
+    if status and text.startswith(str(status)):
+        text = text[len(str(status)):].lstrip(' .:-')
+    if len(text) > 160:
+        text = text[:157].rstrip() + '...'
+    return text or 'без деталей'
+
+
+def _gemini_health_path() -> str:
+    """Файл стану моделей у тій самій кешованій директорії, що й медіа.
+
+    Media-cache prune видаляє лише власні 64-hex каталоги, тож цей файл
+    поруч із ними не стирається.
+    """
+    root = os.environ.get("PROCESSED_MEDIA_CACHE_DIR") or config.PROCESSED_MEDIA_CACHE_DIR
+    return os.path.join(os.path.abspath(os.path.expanduser(str(root))),
+                        config.GEMINI_MODEL_HEALTH_FILENAME)
+
+
+def _load_gemini_health() -> dict:
+    """Читає стан cooldown; відсутній/битий файл — порожній стан, не помилка."""
+    path = _gemini_health_path()
+    try:
+        with open(path, encoding='utf-8') as fh:
+            data = json.load(fh)
+    except FileNotFoundError:
+        return {}
+    except Exception as e:
+        print(f"⚠️ Gemini: файл стану моделей не читається ({e}); "
+              "працюємо без пам'яті про cooldown.")
+        return {}
+    if not isinstance(data, dict):
+        print("⚠️ Gemini: файл стану моделей має несподіваний формат; "
+              "працюємо без пам'яті про cooldown.")
+        return {}
+    state = {}
+    for model, entry in data.items():
+        if not isinstance(model, str) or not isinstance(entry, dict):
+            continue
+        try:
+            until = float(entry.get('cooldown_until') or 0)
+        except (TypeError, ValueError):
+            continue
+        state[model] = {
+            'status': entry.get('status'),
+            'last_error_at': entry.get('last_error_at'),
+            'cooldown_until': until,
+        }
+    return state
+
+
+def _save_gemini_health(state: dict) -> None:
+    """Атомарний запис стану; помилка запису не валить публікацію."""
+    path = _gemini_health_path()
+    tmp_path = f"{path}.tmp-{uuid.uuid4().hex[:12]}"
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(tmp_path, 'w', encoding='utf-8') as fh:
+            json.dump(state, fh, ensure_ascii=False, sort_keys=True)
+        os.replace(tmp_path, path)
+    except Exception as e:
+        print(f"⚠️ Gemini: не вдалося зберегти стан моделей: {e}")
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+
+
+def _gemini_cooldown_seconds(status) -> int:
+    if status == 404:
+        return config.GEMINI_COOLDOWN_NOT_FOUND_SECONDS
+    if status == 429:
+        return config.GEMINI_COOLDOWN_QUOTA_SECONDS
+    if status in (408, 500, 502, 503, 504):
+        return config.GEMINI_COOLDOWN_TRANSIENT_SECONDS
+    return 0
+
+
+def _record_gemini_model_error(model_id: str, status) -> None:
+    """Запам'ятовує проблемну модель, щоб не смикати її щозапуску."""
+    cooldown = _gemini_cooldown_seconds(status)
+    if not cooldown:
+        return
+    now = time.time()
+    state = {m: e for m, e in _load_gemini_health().items()
+             if e['cooldown_until'] > now}
+    state[model_id] = {
+        'status': status,
+        'last_error_at': int(now),
+        'cooldown_until': int(now + cooldown),
+    }
+    _save_gemini_health(state)
+
+
+def _clear_gemini_model_health(model_id: str) -> None:
+    """Успішна модель більше не вважається проблемною."""
+    now = time.time()
+    state = _load_gemini_health()
+    pruned = {m: e for m, e in state.items() if e['cooldown_until'] > now}
+    if model_id in pruned:
+        del pruned[model_id]
+    if pruned != state:
+        _save_gemini_health(pruned)
+
+
+def _filter_gemini_cooldown(models: list) -> tuple:
+    """Ділить моделі на (доступні зараз, у cooldown) зі збереженням порядку."""
+    now = time.time()
+    state = _load_gemini_health()
+    available, cooling = [], []
+    for model in models:
+        entry = state.get(model)
+        if entry and entry['cooldown_until'] > now:
+            cooling.append((model, entry))
+        else:
+            available.append(model)
+    return available, cooling
+
+
+def _format_cooldown_left(seconds: float) -> str:
+    if seconds >= 86400:
+        return f"{seconds / 86400:.0f} дн."
+    if seconds >= 3600:
+        return f"{seconds / 3600:.0f} год."
+    return f"{max(1, int(seconds // 60))} хв."
+
+
 def _valid_caption(text: str, lang_idx: int) -> bool:
     if not text or not (10 <= len(text) <= 600):
         return False
@@ -633,20 +766,39 @@ def discover_gemini_models(client) -> list:
 
 
 def _gemini_models_to_try(client) -> list:
-    """Динамічний список; hardcoded лише fallback при збої/порожньому результаті."""
+    """Динамічний список; hardcoded лише fallback при збої/порожньому результаті.
+
+    Моделі в cooldown (мертві 404, квота 429, тимчасові 5xx) пропускаються,
+    а cap спроб застосовується вже після фільтра, щоб проблемні моделі не
+    витісняли живі з обмеженого списку. Якщо в cooldown усі — пробуємо
+    найлегші попри cooldown: спроба краща за гарантований fallback-опис.
+    """
     try:
         discovered = discover_gemini_models(client)
     except Exception as list_err:
-        print(f"⚠️ Не вдалося опитати моделі Gemini, використовуємо fallback-список: {list_err}")
+        print(f"⚠️ Не вдалося опитати моделі Gemini "
+              f"({_gemini_error_reason(list_err)}), використовуємо fallback-список.")
         discovered = []
     if discovered:
-        capped = discovered[:config.GEMINI_MAX_MODEL_ATTEMPTS]
-        print(f"🤖 Gemini: придатних моделей знайдено {len(discovered)}; "
-              f"порядок спроб: {', '.join(capped)}")
-        return capped
-    fallback = list(config.GEMINI_FALLBACK_MODELS)[:config.GEMINI_MAX_MODEL_ATTEMPTS]
-    print(f"⚠️ Gemini: динамічний список порожній; fallback-порядок: {', '.join(fallback)}")
-    return fallback
+        models, source = discovered, f"придатних моделей знайдено {len(discovered)}"
+    else:
+        models = list(config.GEMINI_FALLBACK_MODELS)
+        source = "динамічний список порожній, fallback-список"
+    available, cooling = _filter_gemini_cooldown(models)
+    if cooling:
+        now = time.time()
+        skipped = ', '.join(
+            f"{model} (статус {entry.get('status')}, ще "
+            f"{_format_cooldown_left(entry['cooldown_until'] - now)})"
+            for model, entry in cooling)
+        print(f"⏸️ Gemini: пропускаємо моделі в cooldown: {skipped}")
+    if not available and models:
+        print("🚨 Gemini: усі придатні моделі в cooldown; "
+              "пробуємо найлегші попри cooldown.")
+        available = models
+    capped = available[:config.GEMINI_MAX_MODEL_ATTEMPTS]
+    print(f"🤖 Gemini: {source}; порядок спроб: {', '.join(capped)}")
+    return capped
 
 
 def generate_multimodal_caption(image_paths, category, date_str, lang_idx):
@@ -736,6 +888,7 @@ def generate_multimodal_caption(image_paths, category, date_str, lang_idx):
                     if _valid_caption(text, lang_idx):
                         LAST_CAPTION_MODEL = model_id
                         LAST_CAPTION_PROVIDER = 'gemini'
+                        _clear_gemini_model_health(model_id)
                         print(f"✅ Gemini: опис дала модель {model_id} за {elapsed:.1f} c.")
                         return text
                     invalid_answers += 1
@@ -748,8 +901,9 @@ def generate_multimodal_caption(image_paths, category, date_str, lang_idx):
                 except Exception as model_err:
                     elapsed = time.monotonic() - started
                     status = _gemini_error_status(model_err)
-                    print(f"⚠️ Gemini: модель {model_id}, статус {status or 'невідомий'}, "
-                          f"{elapsed:.1f} c: {model_err}")
+                    print(f"⚠️ Gemini: {model_id}, статус {status or 'невідомий'}, "
+                          f"{elapsed:.1f} c: {_gemini_error_reason(model_err, status)}")
+                    _record_gemini_model_error(model_id, status)
                     if status in (401, 403):
                         print("🚨 Gemini: проблема ключа/доступу, каскад зупинено.")
                         LAST_CAPTION_PROVIDER = 'fallback-auth'
@@ -775,6 +929,6 @@ def generate_multimodal_caption(image_paths, category, date_str, lang_idx):
         LAST_CAPTION_PROVIDER = 'fallback-all-models'
         return _fallback_caption(pref, category, date_str)
     except Exception as e:
-        print(f"⚠️ Критична помилка Gemini: {e}")
+        print(f"⚠️ Критична помилка Gemini: {_gemini_error_reason(e)}")
         LAST_CAPTION_PROVIDER = 'fallback-error'
         return _fallback_caption(pref, category, date_str)

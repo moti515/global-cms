@@ -73,8 +73,8 @@ class FakeResponse:
 
 
 class GeminiError(Exception):
-    def __init__(self, code):
-        super().__init__(f"HTTP {code}")
+    def __init__(self, code, message=None):
+        super().__init__(message or f"HTTP {code}")
         self.code = code
 
 
@@ -514,6 +514,21 @@ class GeminiTests(unittest.TestCase):
         self.photo = Path("temp_mebli/g.jpg")
         Image.new("RGB", (100, 100)).save(self.photo)
         config.GEMINI_API_KEY = "test-key"
+        # Ізольований файл стану моделей на кожен тест.
+        self.health_dir = tempfile.mkdtemp(prefix="mebli-gemini-health-")
+        env = patch.dict(os.environ,
+                         {"PROCESSED_MEDIA_CACHE_DIR": self.health_dir})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def write_health(self, state):
+        path = Path(self.health_dir) / config.GEMINI_MODEL_HEALTH_FILENAME
+        path.write_text(json.dumps(state), encoding="utf-8")
+        return path
+
+    def read_health(self):
+        path = Path(self.health_dir) / config.GEMINI_MODEL_HEALTH_FILENAME
+        return json.loads(path.read_text(encoding="utf-8"))
 
     def run_caption(self, side_effect):
         client = fake_gemini_client(config.GEMINI_MODELS, side_effect)
@@ -622,6 +637,107 @@ class GeminiTests(unittest.TestCase):
         self.assertEqual(calls[0], calls[1])
         self.assertNotEqual(calls[1], calls[2])
         self.assertIn("затишно", text)
+
+    def test_404_recorded_and_next_selection_skips_model(self):
+        calls = []
+
+        def side_effect(model, contents, config):
+            calls.append(model)
+            if len(calls) == 1:
+                raise GeminiError(
+                    404, "404 NOT_FOUND. {'error': {'code': 404, 'message': "
+                         "'This model is no longer available to new users.', "
+                         "'status': 'NOT_FOUND'}}")
+            return pytypes.SimpleNamespace(
+                text="Гарна шафа і рівні зазори, як вам результат?")
+
+        text, client = self.run_caption(side_effect)
+        self.assertIn("шафа", text)
+        state = self.read_health()
+        dead = config.GEMINI_MODELS[0]
+        self.assertEqual(state[dead]["status"], 404)
+        self.assertGreater(state[dead]["cooldown_until"],
+                           service.time.time() + 29 * 86400)
+        # Наступний вибір мертву модель пропускає, порядок решти той самий.
+        self.assertEqual(service._gemini_models_to_try(client),
+                         config.GEMINI_MODELS[1:])
+
+    def test_expired_cooldown_is_retried(self):
+        now = service.time.time()
+        self.write_health({config.GEMINI_MODELS[0]: {
+            "status": 404, "last_error_at": int(now - 31 * 86400),
+            "cooldown_until": int(now - 60)}})
+        client = fake_gemini_client(config.GEMINI_MODELS, lambda **kw: None)
+        self.assertEqual(service._gemini_models_to_try(client),
+                         config.GEMINI_MODELS)
+
+    def test_429_and_503_cooldown_durations(self):
+        before = service.time.time()
+        service._record_gemini_model_error("gemini-a-flash-lite", 429)
+        service._record_gemini_model_error("gemini-b-flash-lite", 503)
+        state = self.read_health()
+        self.assertAlmostEqual(
+            state["gemini-a-flash-lite"]["cooldown_until"] - before,
+            config.GEMINI_COOLDOWN_QUOTA_SECONDS, delta=5)
+        self.assertAlmostEqual(
+            state["gemini-b-flash-lite"]["cooldown_until"] - before,
+            config.GEMINI_COOLDOWN_TRANSIENT_SECONDS, delta=5)
+
+    def test_success_clears_health_record(self):
+        now = service.time.time()
+        # Cooldown уже прострочений: модель пробують, успіх чистить запис.
+        self.write_health({config.GEMINI_MODELS[0]: {
+            "status": 503, "last_error_at": int(now - 7200),
+            "cooldown_until": int(now - 60)}})
+        text, _ = self.run_caption(
+            lambda model, contents, config: pytypes.SimpleNamespace(
+                text="Гарна шафа і рівні зазори, як вам результат?"))
+        self.assertIn("шафа", text)
+        self.assertNotIn(config.GEMINI_MODELS[0], self.read_health())
+
+    def test_all_in_cooldown_still_tries_lightest(self):
+        now = service.time.time()
+        self.write_health({m: {"status": 404, "last_error_at": int(now),
+                               "cooldown_until": int(now + 86400)}
+                           for m in config.GEMINI_MODELS})
+        client = fake_gemini_client(config.GEMINI_MODELS, lambda **kw: None)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            models = service._gemini_models_to_try(client)
+        self.assertEqual(models, config.GEMINI_MODELS)
+        self.assertIn("усі придатні моделі в cooldown", out.getvalue())
+
+    def test_broken_health_file_does_not_break_selection(self):
+        path = Path(self.health_dir) / config.GEMINI_MODEL_HEALTH_FILENAME
+        path.write_text("{це не json", encoding="utf-8")
+        client = fake_gemini_client(config.GEMINI_MODELS, lambda **kw: None)
+        self.assertEqual(service._gemini_models_to_try(client),
+                         config.GEMINI_MODELS)
+
+    def test_cap_applies_after_cooldown_filter(self):
+        models = [f"gemini-3.{i}-flash-lite" for i in range(1, 10)]
+        now = service.time.time()
+        # Перші три мертві: cap має взяти наступні шість живих, а не три.
+        self.write_health({m: {"status": 404, "last_error_at": int(now),
+                               "cooldown_until": int(now + 86400)}
+                           for m in models[:3]})
+        client = fake_gemini_client(models, lambda **kw: None)
+        self.assertEqual(service._gemini_models_to_try(client), models[3:9])
+
+    def test_error_log_is_one_compact_line(self):
+        def side_effect(model, contents, config):
+            raise GeminiError(
+                404, "404 NOT_FOUND. {'error': {'code': 404, 'message': "
+                     "'This model is no longer available to new users. "
+                     "Please update your code.', 'status': 'NOT_FOUND'}}")
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.run_caption(side_effect)
+        log = out.getvalue()
+        self.assertIn("no longer available", log)
+        self.assertNotIn("'error'", log)
+        self.assertNotIn("{", log)
 
 
 class FacebookTests(unittest.TestCase):
