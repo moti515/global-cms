@@ -21,6 +21,12 @@ on:
           - post
           - story
 
+# Один запуск за раз: паралельні запуски сперечалися б за технічну
+# staging-гілку, Actions cache і лічильники реєстру.
+concurrency:
+  group: publish-social-content
+  cancel-in-progress: false
+
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: 'true'
   PYTHONUNBUFFERED: "1"
@@ -30,26 +36,39 @@ jobs:
   publish-furniture:
     name: 🪑 Публікація (Меблевий гумор)
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     if: ${{ github.event.inputs.target_project == 'furniture' || github.event.inputs.target_project == 'both' }}
+    permissions:
+      contents: write
 
     steps:
       - name: Перевірка коду репозиторію
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Налаштування Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: '3.12'
+          cache: pip
+          cache-dependency-path: friday_furniture_humor/requirements.txt
 
       - name: Встановлення системних залежностей (FFmpeg)
         run: |
-          sudo apt-get update
-          sudo apt-get install -y ffmpeg
+          sudo apt-get update -o Acquire::ForceIPv4=true -o Acquire::Retries=3
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ffmpeg
 
       - name: Встановлення бібліотек Python
         run: |
           python -m pip install --upgrade pip
-          pip install requests google-auth google-auth-oauthlib google-auth-httplib2 google-api-python-client pillow pillow-heif pytz google-genai
+          pip install -r friday_furniture_humor/requirements.txt
+
+      - name: Відновлення processed-media cache
+        uses: actions/cache/restore@v4
+        with:
+          path: .cache/friday-humor-furniture
+          key: friday-humor-furniture-v1-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            friday-humor-furniture-v1-${{ runner.os }}-
 
       - name: Запуск публікатора [Меблевий гумор]
         env:
@@ -61,33 +80,73 @@ jobs:
           IG_USER_ID: ${{ secrets.FURNITURE_H_IG_USER_ID }}
           FB_PAGE_ID: ${{ secrets.FURNITURE_H_FB_PAGE_ID }}
           META_ACCESS_TOKEN: ${{ secrets.FURNITURE_H_META_ACCESS_TOKEN }}
+          # GitHub-staging для Instagram + опційний Cloudinary-резерв:
+          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+          GITHUB_STAGING_BRANCH: "tmp-story-assets"
+          CLOUDINARY_CLOUD_NAME: ${{ secrets.CLOUDINARY_CLOUD_NAME }}
+          CLOUDINARY_API_KEY: ${{ secrets.CLOUDINARY_API_KEY }}
+          CLOUDINARY_API_SECRET: ${{ secrets.CLOUDINARY_API_SECRET }}
+          PROCESSED_MEDIA_CACHE_DIR: ${{ github.workspace }}/.cache/friday-humor-furniture
           MODE: ${{ github.event.inputs.forced_mode }}
         run: |
           python friday_furniture_humor/main.py "$MODE" "Меблевий гумор"
 
+      - name: Збереження processed-media cache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: .cache/friday-humor-furniture
+          key: friday-humor-furniture-v1-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Підсумок запуску
+        if: always()
+        run: |
+          echo "### Publish Social Content — Меблевий гумор" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Режим: ${{ github.event.inputs.forced_mode }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Статус job: ${{ job.status }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Деталі файла/кешу/хостингу/моделі/ID постів: рядок RESULT у лозі кроку публікатора." >> "$GITHUB_STEP_SUMMARY"
+
   publish-friday:
     name: 🎉 Публікація (П'ятниця)
     runs-on: ubuntu-latest
-    if: ${{ github.event.inputs.target_project == 'friday' || github.event.inputs.target_project == 'both' }}
+    timeout-minutes: 30
+    # Після Меблевого гумору, а не паралельно: спільна staging-гілка.
+    # always() — щоб target_project=friday працював, коли перший job пропущено.
+    needs: publish-furniture
+    if: ${{ always() && (github.event.inputs.target_project == 'friday' || github.event.inputs.target_project == 'both') }}
+    permissions:
+      contents: write
 
     steps:
       - name: Перевірка коду репозиторію
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Налаштування Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: '3.12'
+          cache: pip
+          cache-dependency-path: friday_furniture_humor/requirements.txt
 
       - name: Встановлення системних залежностей (FFmpeg)
         run: |
-          sudo apt-get update
-          sudo apt-get install -y ffmpeg
+          sudo apt-get update -o Acquire::ForceIPv4=true -o Acquire::Retries=3
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ffmpeg
 
       - name: Встановлення бібліотек Python
         run: |
           python -m pip install --upgrade pip
-          pip install requests google-auth google-auth-oauthlib google-auth-httplib2 google-api-python-client pillow pillow-heif pytz google-genai
+          pip install -r friday_furniture_humor/requirements.txt
+
+      - name: Відновлення processed-media cache
+        uses: actions/cache/restore@v4
+        with:
+          path: .cache/friday-humor-friday
+          key: friday-humor-friday-v1-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            friday-humor-friday-v1-${{ runner.os }}-
 
       - name: Запуск публікатора [П'ятниця]
         env:
@@ -99,6 +158,30 @@ jobs:
           IG_USER_ID: ${{ secrets.FRIDAY_IG_USER_ID }}
           FB_PAGE_ID: ${{ secrets.FRIDAY_FB_PAGE_ID }}
           META_ACCESS_TOKEN: ${{ secrets.FRIDAY_META_ACCESS_TOKEN }}
+          # GitHub-staging для Instagram + опційний Cloudinary-резерв:
+          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+          GITHUB_STAGING_BRANCH: "tmp-story-assets"
+          CLOUDINARY_CLOUD_NAME: ${{ secrets.CLOUDINARY_CLOUD_NAME }}
+          CLOUDINARY_API_KEY: ${{ secrets.CLOUDINARY_API_KEY }}
+          CLOUDINARY_API_SECRET: ${{ secrets.CLOUDINARY_API_SECRET }}
+          PROCESSED_MEDIA_CACHE_DIR: ${{ github.workspace }}/.cache/friday-humor-friday
           MODE: ${{ github.event.inputs.forced_mode }}
         run: |
           python friday_furniture_humor/main.py "$MODE" "П'ятниця"
+
+      - name: Збереження processed-media cache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: .cache/friday-humor-friday
+          key: friday-humor-friday-v1-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Підсумок запуску
+        if: always()
+        run: |
+          echo "### Publish Social Content — П'ятниця" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Режим: ${{ github.event.inputs.forced_mode }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Статус job: ${{ job.status }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Деталі файла/кешу/хостингу/моделі/ID постів: рядок RESULT у лозі кроку публікатора." >> "$GITHUB_STEP_SUMMARY"
