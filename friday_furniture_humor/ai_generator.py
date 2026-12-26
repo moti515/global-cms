@@ -1,13 +1,11 @@
-import os
 import io
-import base64
+import os
 from datetime import datetime, date, timedelta
-from concurrent.futures import ThreadPoolExecutor, TimeoutError
-from PIL import Image
-from google import genai
-from google.genai import types
 
-from config import GEMINI_API_KEY, GEMINI_MODELS
+from PIL import Image
+
+import gemini_models
+from config import GEMINI_API_KEY
 
 
 def get_orthodox_easter(year: int) -> date:
@@ -138,54 +136,42 @@ def get_rotated_language_template() -> str:
     return "\n\n".join(template_lines)
 
 
-def _call_gemini_api_with_timeout(model: str, prompt: str, image_bytes: bytes) -> str:
-    """
-    Внутрішня функція для виконання запиту до Gemini з таймаутом HTTP-мережі.
-    Використовує глобальний GEMINI_API_KEY.
-    """
-    client = genai.Client(
-        api_key=GEMINI_API_KEY,
-        http_options=types.HttpOptions(timeout=40000)
-    )
-    
-    inputs = [
-        prompt,
-        types.Part.from_bytes(data=image_bytes, mime_type="image/jpeg")
-    ]
-    
-    response = client.models.generate_content(
-        model=model,
-        contents=inputs
-    )
-    
-    if response and response.text:
-        return response.text
-
-    return ""
+def _valid_caption(text: str) -> bool:
+    """Підпис придатний: не порожній, не вступ/лапки, у межах ліміту Meta."""
+    if not text or not (20 <= len(text) <= 2200):
+        return False
+    if text.lstrip().startswith(('"', "'", '«')):
+        return False
+    lowered = text.lower()
+    return not lowered.startswith(('ось ', 'here is', "here's", 'hier ist',
+                                   'caption:', 'підпис:'))
 
 
 def generate_multimodal_caption(image_path, category, tab_name):
     """
-    Аналізує зображення за допомогою Google GenAI SDK та генерує тримовний гумористичний підпис.
+    Аналізує зображення Gemini і генерує тримовний гумористичний підпис.
     Порядок мов змінюється за принципом каруселі щодня.
+
+    Моделі опитування/каскад/cooldown — gemini_models (динамічний
+    models.list(), від найлегших до вищих, пам'ять про впалі моделі).
+    Якщо жодна модель не дала валідного підпису — резервний підпис,
+    публікація через Gemini не падає.
     """
     is_furniture = "мебл" in tab_name.lower()
     lang_format = get_rotated_language_template()
 
     if not GEMINI_API_KEY:
-        if is_furniture:
-            return "Трохи меблевого гумору вам у стрічку! Як вам? 👇😂 #меблі #інтерєр #гумор"
-        return "Усміхніться! Гарного настрою! 😉 #гумор #розваги #п_ятниця"
+        gemini_models.LAST_CAPTION_PROVIDER = 'fallback-no-key'
+        return fallback_caption(tab_name)
 
     try:
         if not os.path.exists(image_path):
             raise FileNotFoundError(f"Файл {image_path} не знайдено.")
-            
+
         try:
             with Image.open(image_path) as img:
-                if img.mode in ("RGBA", "P"):
-                    img = img.convert("RGB")
-                img.thumbnail((1024, 1024))
+                img = img.convert("RGB")
+                img.thumbnail((768, 768))
                 buffer = io.BytesIO()
                 img.save(buffer, format="JPEG", quality=82, optimize=True)
                 image_bytes = buffer.getvalue()
@@ -235,33 +221,18 @@ def generate_multimodal_caption(image_path, category, tab_name):
                 f"{lang_format}"
             )
 
-        # -------------------------------------------------------------
-        # ВИКОНАННЯ ЗАПИТУ З ЖОРСТКИМ ТАЙМАУТОМ В 45 СЕКУНД
-        # -------------------------------------------------------------
-        for model in GEMINI_MODELS:
-            print(f"🚀 Спроба генерації підпису через {model} (таймаут 45с)...", flush=True)
-            try:
-                with ThreadPoolExecutor(max_workers=1) as executor:
-                    # Передаємо строго 3 аргументи для 3 параметрів функції:
-                    future = executor.submit(_call_gemini_api_with_timeout, model, prompt, image_bytes)
-                    result_text = future.result(timeout=45)
-                    
-                    if result_text and result_text.strip():
-                        return result_text.strip()
-                    else:
-                        print(f"⚠️ Модель {model} повернула порожню відповідь.")
-
-            except TimeoutError:
-                print(f"⏱️ ТАЙМАУТ: Модель {model} не відповіла за 45 секунд! Переходимо до наступної.")
-            except Exception as model_err:
-                print(f"⚠️ Помилка моделі {model}: {model_err}. Переходимо до наступної.")
-                continue
-                
+        text = gemini_models.generate_caption_text(prompt, image_bytes, _valid_caption)
+        if text:
+            return text
         print("⚠️ Жодна з моделей Gemini не відповіла успішно, активовано резервний підпис.")
-        
     except Exception as general_err:
         print(f"⚠️ Загальний збій блоку ШІ-генерації: {general_err}")
-        
-    if is_furniture:
+
+    return fallback_caption(tab_name)
+
+
+def fallback_caption(tab_name):
+    """Резервний підпис, коли Gemini недоступний або немає кадру для аналізу."""
+    if "мебл" in tab_name.lower():
         return "Трохи меблевого гумору вам у стрічку! Як вам? 👇😂 #меблі #гумор"
     return "Трохи гумору вам у стрічку! Як вам? 👇😂 #гумор #розваги"

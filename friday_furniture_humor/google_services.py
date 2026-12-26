@@ -81,3 +81,15 @@ def download_file_from_drive(drive_service, file_id, local_path):
         done = False
         while not done:
             _, done = downloader.next_chunk()
+
+
+def get_drive_file_metadata(drive_service, file_id):
+    """Metadata для fingerprint processed-media cache; None при помилці."""
+    try:
+        return drive_service.files().get(
+            fileId=file_id,
+            fields="id,name,mimeType,size,md5Checksum,modifiedTime",
+        ).execute()
+    except Exception as e:
+        print(f"⚠️ Не вдалося отримати metadata Drive для cache: {e}")
+        return None

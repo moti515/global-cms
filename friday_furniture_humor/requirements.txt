@@ -1,0 +1,10 @@
+# Залежності workflow Publish Social Content (Меблевий гумор / П'ятниця).
+# Версії обмежено сумісними діапазонами, щоб pip не підтягнув несумісний major.
+google-genai>=3.9.0,<3.13.0
+requests>=2.31.0,<3.0.0
+google-auth>=2.29.0,<3.0.0
+google-auth-oauthlib>=1.2.0,<2.0.0
+google-auth-httplib2>=0.2.0,<1.0.0
+google-api-python-client>=2.116.0,<3.0.0
+Pillow>=10.2.0,<12.0.0
+pillow-heif>=0.16.0,<1.0.0
