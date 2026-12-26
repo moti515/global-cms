@@ -204,12 +204,17 @@ def extract_video_frame(video_path: str, output_frame_path: str):
         print("⚠️ FFmpeg не знайдено. Кадр для Gemini не витягнуто.")
         return None
     try:
-        cmd = ['ffmpeg', '-y', '-ss', '00:00:01', '-i', video_path,
-               '-vframes', '1', '-q:v', '3', output_frame_path]
-        result = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-                                text=True, timeout=120)
-        if result.returncode == 0 and os.path.exists(output_frame_path):
-            return output_frame_path
+        # Спочатку кадр на 1-й секунді; короткі меми/GIF можуть бути
+        # коротшими за секунду — тоді беремо перший кадр.
+        for seek in ('00:00:01', '00:00:00'):
+            cmd = ['ffmpeg', '-y', '-ss', seek, '-i', video_path,
+                   '-vframes', '1', '-q:v', '3', output_frame_path]
+            result = subprocess.run(cmd, stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.PIPE,
+                                    text=True, timeout=120)
+            if result.returncode == 0 and os.path.exists(output_frame_path) \
+                    and os.path.getsize(output_frame_path) > 0:
+                return output_frame_path
         print(f"⚠️ FFmpeg не витягнув кадр: {result.stderr.strip()[:300]}")
     except Exception as e:
         print(f"⚠️ Помилка витягування кадру: {e}")
