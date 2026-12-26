@@ -24,3 +24,29 @@ VALID_EXTENSIONS = (
     '.3gp', '.avi', '.gif', '.heic', '.heif', '.jpeg', '.jpg', 
     '.mkv', '.mov', '.mp4', '.mpeg', '.mpg', '.tif', '.tiff', '.webp', '.png'
 )
+
+# 🤖 GEMINI: динамічне опитування моделей (gemini_models.py), hardcoded — лише fallback
+GEMINI_FALLBACK_MODELS = [
+    "gemini-3.1-flash-lite",
+    "gemini-3.5-flash-lite",
+    "gemini-2.5-flash-lite",
+    "gemini-2.5-flash",
+    "gemini-3.5-flash",
+]
+GEMINI_MAX_MODEL_ATTEMPTS = 6
+GEMINI_REQUEST_TIMEOUT_MS = 25_000
+GEMINI_TOTAL_BUDGET_SECONDS = 90
+GEMINI_HEALTH_DIR = os.environ.get(
+    "GEMINI_HEALTH_DIR", os.path.join(os.path.expanduser("~"), ".cache", "tiktok-gemini"))
+GEMINI_MODEL_HEALTH_FILENAME = "gemini-model-health.json"
+GEMINI_COOLDOWN_NOT_FOUND_SECONDS = 30 * 24 * 3600   # 404: модель мертва
+GEMINI_COOLDOWN_QUOTA_SECONDS = 6 * 3600             # 429: ліміт/квота
+GEMINI_COOLDOWN_TRANSIENT_SECONDS = 3600             # 408/5xx: тимчасовий збій
+
+# 🎬 Якість публікації: кодування за якістю (CRF), а не низьким бітрейтом.
+# Стискається лише кадр для Gemini; ролик для TikTok — максимально якісний.
+VIDEO_CRF = 18
+VIDEO_PRESET = "fast"
+VIDEO_MAXRATE = "12000k"
+VIDEO_BUFSIZE = "24000k"
+AUDIO_BITRATE = "192k"

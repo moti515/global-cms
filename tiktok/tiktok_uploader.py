@@ -30,6 +30,31 @@ import requests
 API_BASE = os.environ.get("ZERNIO_API_BASE", "https://zernio.com/api/v1").rstrip("/")
 MAX_VIDEO_BYTES = int(287.6 * 1024 * 1024)  # Zernio TikTok video limit
 PUBLIC = "PUBLIC_TO_EVERYONE"
+RETRY_STATUSES = (408, 429, 500, 502, 503, 504)
+RETRY_DELAYS = (10, 30)  # секунди між повторами публікації при 5xx/429
+
+
+def _request_with_retries(method, url, **kwargs):
+    """HTTP із повторами при тимчасових помилках (503 від Zernio 23.12
+    фарбував весь запуск у червоний). Повертає останню відповідь або
+    піднімає останній виняток мережі."""
+    last_exc = None
+    for attempt in range(len(RETRY_DELAYS) + 1):
+        try:
+            response = requests.request(method, url, **kwargs)
+        except requests.RequestException as e:
+            last_exc = e
+            response = None
+        if response is not None and response.status_code not in RETRY_STATUSES:
+            return response
+        if attempt < len(RETRY_DELAYS):
+            status = response.status_code if response is not None else 'мережа'
+            print(f"⚠️ Zernio: {method} {url.rsplit('/', 1)[-1]} → {status}, "
+                  f"повтор {attempt + 1}/{len(RETRY_DELAYS)} за {RETRY_DELAYS[attempt]} c...")
+            time.sleep(RETRY_DELAYS[attempt])
+    if response is None:
+        raise last_exc
+    return response
 
 
 def _headers(api_key, extra=None):
@@ -56,8 +81,8 @@ def find_tiktok_account_id(api_key):
     if configured:
         return configured
 
-    response = requests.get(
-        f"{API_BASE}/accounts",
+    response = _request_with_retries(
+        "GET", f"{API_BASE}/accounts",
         headers=_headers(api_key),
         params={"platform": "tiktok"},
         timeout=30,
@@ -91,8 +116,8 @@ def find_tiktok_account_id(api_key):
 
 def check_creator_can_post_publicly(api_key, account_id):
     """Verify PUBLIC_TO_EVERYONE is allowed before uploading anything."""
-    response = requests.get(
-        f"{API_BASE}/accounts/{account_id}/tiktok/creator-info",
+    response = _request_with_retries(
+        "GET", f"{API_BASE}/accounts/{account_id}/tiktok/creator-info",
         headers=_headers(api_key),
         params={"mediaType": "video"},
         timeout=30,
@@ -120,8 +145,8 @@ def _upload_media(api_key, video_path):
         _fail(f"відео {size / 1024 / 1024:.1f} МБ більше ліміту Zernio 287.6 МБ")
         return None
 
-    presign = requests.post(
-        f"{API_BASE}/media/presign",
+    presign = _request_with_retries(
+        "POST", f"{API_BASE}/media/presign",
         headers=_headers(api_key),
         json={
             "filename": os.path.basename(video_path),
@@ -179,6 +204,7 @@ def _wait_for_publish(api_key, post_id, timeout_sec=300):
                 if status == "published":
                     url = entry.get("platformPostUrl")
                     print(f"🚀 Zernio: опубліковано публічно{': ' + url if url else ''}")
+                    print(f"RESULT tiktok published url={url or '-'}")
                     return True
                 if status in ("failed", "error"):
                     return _fail(f"TikTok відхилив пост: {entry.get('errorMessage')}")
@@ -226,8 +252,9 @@ def upload_to_tiktok(video_path, description):
     if dry_run:
         body["dryRun"] = True
 
-    response = requests.post(
-        f"{API_BASE}/posts",
+    # Той самий Idempotency-Key на повторах: дубль не створиться.
+    response = _request_with_retries(
+        "POST", f"{API_BASE}/posts",
         headers=_headers(
             api_key,
             {"Idempotency-Key": _idempotency_key(video_path, description, account_id)},
@@ -262,6 +289,7 @@ def upload_to_tiktok(video_path, description):
             if status == "published":
                 url = entry.get("platformPostUrl")
                 print(f"🚀 Zernio: опубліковано публічно{': ' + url if url else ''}")
+                print(f"RESULT tiktok published url={url or '-'}")
                 return True
             if status in ("failed", "error"):
                 return _fail(f"TikTok відхилив пост: {entry.get('errorMessage')}")

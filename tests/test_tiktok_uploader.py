@@ -56,7 +56,12 @@ def fake_put(url, **kw):
     return Resp(200)
 
 
-up.requests = types.SimpleNamespace(get=fake_get, post=fake_post, put=fake_put)
+def fake_request(method, url, **kw):
+    return fake_get(url, **kw) if method == "GET" else fake_post(url, **kw)
+
+up.requests = types.SimpleNamespace(request=fake_request, put=fake_put,
+                                    RequestException=Exception)
+up.RETRY_DELAYS = (0, 0)
 
 with tempfile.NamedTemporaryFile(suffix=".mp4", delete=False) as fh:
     fh.write(b"\x00" * 2048)
@@ -95,7 +100,9 @@ def fake_get_private(url, **kw):
                           "privacyLevels": [{"value": "SELF_ONLY"}]})
     return fake_get(url, **kw)
 
-up.requests.get = fake_get_private
+def fake_request_private(method, url, **kw):
+    return fake_get_private(url, **kw) if method == "GET" else fake_post(url, **kw)
+up.requests.request = fake_request_private
 CALLS.clear()
 assert up.upload_to_tiktok(video, "тест") is False
 assert not [c for c in CALLS if c[0] in ("POST", "PUT")]

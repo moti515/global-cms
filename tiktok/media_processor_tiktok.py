@@ -2,7 +2,8 @@ import os
 import sys
 import time
 import random
-import base64
+import io
+import re
 import subprocess
 import textwrap
 from datetime import datetime
@@ -15,7 +16,10 @@ Image.MAX_IMAGE_PIXELS = None
 from googleapiclient.http import MediaIoBaseDownload
 from auth_tiktok import get_gdrive_service
 import config_tiktok
-from config_tiktok import FINAL_FPS, MUSIC_FALLBACK_PATH
+from config_tiktok import (FINAL_FPS, MUSIC_FALLBACK_PATH, VIDEO_CRF,
+                           VIDEO_PRESET, VIDEO_MAXRATE, VIDEO_BUFSIZE,
+                           AUDIO_BITRATE)
+import gemini_models
 
 def get_video_duration(input_path):
     """Отримує тривалість відео за допомогою ffprobe."""
@@ -57,8 +61,8 @@ def sanitize_video(input_path):
     cmd = [
         'ffmpeg', '-y',
         '-i', input_path,
-        '-c:v', 'libx264', '-pix_fmt', 'yuv420p',
-        '-c:a', 'aac',
+        '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-crf', str(VIDEO_CRF),
+        '-preset', VIDEO_PRESET, '-c:a', 'aac', '-b:a', AUDIO_BITRATE,
         temp_path
     ]    
 
@@ -83,7 +87,7 @@ def gif_to_mp4(gif_path, mp4_path):
         'ffmpeg', '-y',
         '-i', gif_path,
         '-movflags', 'faststart',
-        '-pix_fmt', 'yuv420p',
+        '-pix_fmt', 'yuv420p', '-crf', str(VIDEO_CRF), '-preset', VIDEO_PRESET,
         '-vf', 'scale=trunc(iw/2)*2:trunc(ih/2)*2',
         mp4_path
     ]
@@ -95,30 +99,55 @@ def gif_to_mp4(gif_path, mp4_path):
         return False
 
 # 🧠 ШІ ГЕНЕРАЦІЯ ОПИСУ С ЗБЕРЕЖЕННЯМ КОНТЕКСТУ СТОРІТЕЛІНГУ
+def _gemini_frame_bytes(image_path, max_side=768):
+    """Стиснута копія кадру лише для Gemini; публікація йде з оригіналу."""
+    try:
+        with Image.open(image_path) as img:
+            img = ImageOps.exif_transpose(img).convert('RGB')
+            img.thumbnail((max_side, max_side))
+            buffer = io.BytesIO()
+            img.save(buffer, format='JPEG', quality=82, optimize=True)
+            return buffer.getvalue()
+    except Exception as e:
+        print(f"⚠️ Gemini: не вдалося підготувати кадр {image_path}: {e}")
+        return None
+
+
+def _valid_tiktok_caption(text):
+    """Підпис для титру: короткий, український, один рядок, без лапок/хештегів."""
+    if not text or not (5 <= len(text) <= 110):
+        return False
+    if '\n' in text or '#' in text or text.lstrip().startswith(('"', "'", '«')):
+        return False
+    if not re.search(r'[А-Яа-яІіЇїЄєҐґ]', text):
+        return False
+    return not text.lower().startswith(('ось ', 'caption:', 'підпис:'))
+
+
 def generate_ai_metadata(file_path, date_str, location_geo, previous_captions=None):
-    """Аналізує візуальний контент через Gemini з урахуванням описів попередніх медіа."""
-    gemini_key = os.environ.get("GEMINI_API_KEY")
+    """Аналізує візуальний контент через Gemini з урахуванням описів попередніх медіа.
+
+    Моделі — gemini_models: динамічне опитування від легких до вищих,
+    класифікація помилок, cooldown впалих моделей між запусками, лог
+    кожної спроби. Fallback-опис ставиться гучно, з причиною в лозі.
+    """
     year = date_str.split('.')[-1] if date_str and '.' in date_str else "2026"
     location = location_geo if (location_geo and location_geo != "Невідоме місце") else ""
-    
-    if not gemini_key:
-        print("⚠️ GEMINI_API_KEY не знайдено. Працює дефолтна метадата.")
+
+    if not os.environ.get("GEMINI_API_KEY"):
+        print("⚠️ GEMINI_API_KEY не знайдено. Fallback-опис: «Естетика моменту».")
         return "Естетика моменту", year, location
 
     temp_frame = None
     is_video = file_path.lower().endswith(('.mp4', '.mov', '.avi', '.mkv', '.3gp', '.gif'))
-    
     if is_video:
         temp_frame = file_path + "_ai_target.jpg"
         if not extract_frame_from_video(file_path, temp_frame):
             temp_frame = None
-
     target_image_path = temp_frame if is_video else file_path
 
-    # Формуємо блок контексту попередніх описів
     story_context = ""
-    if previous_captions and len(previous_captions) > 0:
-        # Беремо останні 3 описи для економії токенів
+    if previous_captions:
         recent_captions = "\n".join([f"- «{cap}»" for cap in previous_captions[-3:]])
         story_context = (
             "\nОПИСИ ПОПЕРЕДНІХ МЕДІА З ЦІЄЇ СЕРІЇ/ДНЯ:\n"
@@ -126,89 +155,95 @@ def generate_ai_metadata(file_path, date_str, location_geo, previous_captions=No
             "ВИМОГИ ДО ПОСЛІДОВНОСТІ (СНОПШОТ-СТОРІТЕЛІНГ):\n"
             "• Опис має бути ПРОДОВЖЕННЯМ або новим акцентом спільної історії.\n"
             "• КРИТИЧНО: НЕ повторюй ключові слова, однакові прикметники, заклики чи структуру речень з попередніх описів.\n"
-            "• Змінюй фокус: якщо минулий опис був про емоції — цей зроби про деталь, атмосферу або динаміку кадрa.\n"
+            "• Змінюй фокус: якщо минулий опис був про емоції — цей зроби про деталь, атмосферу або динаміку кадра.\n"
         )
 
-    # Оновлений сучасний промпт
     prompt = (
         "Ти — експерт із вірусного travel-контенту TikTok та майстер сторітелінгу.\n"
-        "Проаналізуй це зображення/кадр та згенеруй один короткий, влучний та естетичний підпис (1 речення або фраза).\n\n"
+        "Проаналізуй це зображення/кадр та згенеруй один короткий, влучний та естетичний підпис.\n\n"
         f"Атмосферний контекст (НЕ згадуй ці дані прямо): Локація — {location}, Рік — {year}.\n"
         f"{story_context}\n"
         "ПРАВИЛА:\n"
-        "1. Напиши текст виключно УКРАЇНСЬКОЮ мовою.\n"
+        "1. Напиши текст виключно УКРАЇНСЬКОЮ мовою, максимум 12 слів і 90 символів — це титр на відео.\n"
         "2. Жодної банальщини («неймовірна краса», «чудовий день» тощо). Тільки живий, сучасний та інтригуючий вайб.\n"
         "3. ЗАБОРОНА: Не згадуй назву локації чи рік у тексті прямо.\n"
-        "4. Формат відповідає TikTok: видай ЛИШЕ готовий текст підпису без лапок та пояснень."
+        "4. Формат відповідає TikTok: видай ЛИШЕ готовий текст підпису одним рядком, без лапок, хештегів та пояснень."
     )
 
-    models_to_try = [
-            "gemini-3.7-flash",
-            "gemini-3.6-flash",
-            "gemini-3.5-flash",
-            "gemini-3.5-flash-lite",
-            "gemini-3.1-flash-lite",
-            "gemini-2.5-flash",
-            "gemini-2.5-flash-lite"
-        ]
-    trending_text = "Краса в простих деталях"
+    trending_text = None
+    image_bytes = _gemini_frame_bytes(target_image_path) if target_image_path else None
+    if image_bytes:
+        trending_text = gemini_models.generate_caption_text(
+            prompt, image_bytes, _valid_tiktok_caption)
+    if not trending_text:
+        provider = getattr(gemini_models, 'LAST_CAPTION_PROVIDER', None)
+        print(f"⚠️ Gemini не дав опису ({provider or 'немає кадру'}). "
+              "Fallback-опис: «Краса в простих деталях».")
+        trending_text = "Краса в простих деталях"
 
-    if target_image_path and os.path.exists(target_image_path):
-        try:
-            with open(target_image_path, "rb") as f:
-                image_bytes = f.read()
-            base64_image = base64.b64encode(image_bytes).decode('utf-8')
-            
-            payload = {
-                "contents": [{
-                    "parts": [
-                        {"text": prompt},
-                        {"inlineData": {"mimeType": "image/jpeg", "data": base64_image}}
-                    ]
-                }]
-            }
-            
-            for model in models_to_try:
-                url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={gemini_key}"
-                try:
-                    res = requests.post(url, json=payload, timeout=15).json()
-                    if 'candidates' in res and res['candidates']:
-                        text_output = res['candidates'][0]['content']['parts'][0]['text'].strip()
-                        if text_output:
-                            trending_text = text_output
-                            break
-                except:
-                    continue
-        except Exception as e:
-            print(f"⚠️ Помилка ШІ аналізу медіафайлу: {e}")
-    
     if temp_frame and os.path.exists(temp_frame):
         os.remove(temp_frame)
-
     return trending_text, year, location
 
 
 # 🎨 ГЕНЕРАЦІЯ АДАПТИВНИХ PNG-ОВЕРЛЕЇВ З АВТОПЕРЕНЕСЕННЯМ РЯДКІВ
+def _wrap_overlay_text(text, font, max_width, measure):
+    """Перенос рядків, який ніколи не виходить за ширину.
+
+    Довге слово, що не влазить цілком, розбивається по символах — раніше
+    воно центрувалося з від'ємною координатою і на відео лишалася тільки
+    середина слова («дві букви»).
+    """
+    lines, current = [], ""
+    for word in str(text).split():
+        while measure.textlength(word, font=font) > max_width:
+            room = max_width - (measure.textlength(current + " ", font=font) if current else 0)
+            cut = 1
+            while cut < len(word) and measure.textlength(word[:cut + 1], font=font) <= room:
+                cut += 1
+            piece, word = word[:cut], word[cut:]
+            lines.append((current + " " + piece).strip())
+            current = ""
+        candidate = (current + " " + word).strip()
+        if measure.textlength(candidate, font=font) <= max_width:
+            current = candidate
+        else:
+            if current:
+                lines.append(current)
+            current = word
+    if current:
+        lines.append(current)
+    return lines
+
+
+def _fit_overlay_lines(text, font_path, base_size, max_width, max_lines, measure):
+    """Підбирає найбільший шрифт, за якого текст влазить у max_lines рядків."""
+    size = base_size
+    while size >= 24:
+        try:
+            font = ImageFont.truetype(font_path, size)
+        except IOError:
+            font = ImageFont.load_default()
+            return font, _wrap_overlay_text(text, font, max_width, measure)[:max_lines]
+        lines = _wrap_overlay_text(text, font, max_width, measure)
+        if len(lines) <= max_lines:
+            return font, lines
+        size -= 4
+    font = ImageFont.truetype(font_path, 24)
+    return font, _wrap_overlay_text(text, font, max_width, measure)[:max_lines]
+
+
 def generate_tiktok_overlays(text_info, base_name, target_w=1080, target_h=1920):
     """
     Створює два окремі прозорі PNG-шари (для заголовка та метаданих).
-    Автоматично переносить довгий нижній підпис, запобігаючи виходу за межі екрана.
+    Текст гарантовано влазить у ширину: довгі слова розбиваються, шрифт
+    автоматично зменшується, кількість рядків обмежена.
     """
     trending_text, year, location = text_info
-    
+
     title_overlay = Image.new('RGBA', (target_w, target_h), (0, 0, 0, 0))
     meta_overlay = Image.new('RGBA', (target_w, target_h), (0, 0, 0, 0))
-    
     font_path = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
-    font_size_main = 46
-    font_size_meta = 36
-    
-    try:
-        font_main = ImageFont.truetype(font_path, font_size_main)
-        font_meta = ImageFont.truetype(font_path, font_size_meta)
-    except IOError:
-        font_main = ImageFont.load_default()
-        font_meta = ImageFont.load_default()
 
     try:
         from pilmoji import Pilmoji
@@ -224,68 +259,40 @@ def generate_tiktok_overlays(text_info, base_name, target_w=1080, target_h=1920)
             d = ImageDraw.Draw(canvas)
             d.text(position, content, font=font, fill=fill_color, stroke_width=stroke_width, stroke_fill=stroke_color)
 
-    # Використовуємо тимчасове полотно для замірів довжини тексту
     draw_measure = ImageDraw.Draw(title_overlay)
 
-    # 1. Форматування головного тексту (Зверху по центру, макс. ширина 920px)
-    title_lines = []
+    # 1. Головний текст зверху по центру, макс. ширина 920px, до 4 рядків
     if trending_text:
-        words = trending_text.split()
-        current_line = []
-        for word in words:
-            current_line.append(word)
-            if draw_measure.textlength(" ".join(current_line), font=font_main) > (target_w - 160):
-                current_line.pop()
-                title_lines.append(" ".join(current_line))
-                current_line = [word]
-        if current_line:
-            title_lines.append(" ".join(current_line))
+        font_main, title_lines = _fit_overlay_lines(
+            trending_text, font_path, 46, target_w - 160, 4, draw_measure)
+        line_height = int(font_main.size * 1.3) if hasattr(font_main, 'size') else 60
+        start_y = 250
+        for i, line in enumerate(title_lines):
+            bbox = draw_measure.textbbox((0, 0), line, font=font_main)
+            text_w = bbox[2] - bbox[0]
+            current_x = max(40, (target_w - text_w) // 2 - bbox[0])
+            draw_text_dynamic(title_overlay, (current_x, start_y + i * line_height),
+                              line, font_main, (255, 255, 255))
 
-    start_y = 250
-    line_height = 60
-    for i, line in enumerate(title_lines):
-        bbox = draw_measure.textbbox((0, 0), line, font=font_main)
-        text_w = bbox[2] - bbox[0]
-        current_x = (target_w - text_w) // 2
-        current_y = start_y + (i * line_height)
-        draw_text_dynamic(title_overlay, (current_x, current_y), line, font_main, (255, 255, 255))
-
-    # 2. Форматування метаданих (Знизу зліва, з автоматичним переносом)
+    # 2. Метадані знизу зліва, безпечні поля 70px, до 3 рядків
     meta_parts = []
     if location and location != "Невідоме місце":
         meta_parts.append(location)
     if year:
         meta_parts.append(str(year))
-        
     meta_text = " | ".join(meta_parts)
-    
-    meta_lines = []
     if meta_text:
-        words = meta_text.split()
-        current_line = []
-        for word in words:
-            current_line.append(word)
-            # Залишаємо безпечні поля по 70px з кожного боку (1080 - 140 = 940px)
-            if draw_measure.textlength(" ".join(current_line), font=font_meta) > (target_w - 140):
-                current_line.pop()
-                meta_lines.append(" ".join(current_line))
-                current_line = [word]
-        if current_line:
-            meta_lines.append(" ".join(current_line))
-
-    # Малюємо нижній текст. Якщо рядків декілька, вони будуть акуратно будуватися вниз від y=1600
-    start_meta_y = 1600
-    meta_line_height = 48
-    for i, line in enumerate(meta_lines):
-        current_y = start_meta_y + (i * meta_line_height)
-        draw_text_dynamic(meta_overlay, (70, current_y), line, font_meta, (255, 240, 100))
+        font_meta, meta_lines = _fit_overlay_lines(
+            meta_text, font_path, 36, target_w - 140, 3, draw_measure)
+        meta_line_height = int(font_meta.size * 1.33) if hasattr(font_meta, 'size') else 48
+        for i, line in enumerate(meta_lines):
+            draw_text_dynamic(meta_overlay, (70, 1600 + i * meta_line_height),
+                              line, font_meta, (255, 240, 100))
 
     title_path = f"temp_title_{base_name}.png"
     meta_path = f"temp_meta_{base_name}.png"
-    
     title_overlay.save(title_path, 'PNG')
     meta_overlay.save(meta_path, 'PNG')
-    
     return title_path, meta_path
 
 
@@ -326,16 +333,17 @@ def process_video_item(input_path, output_path, text_info, target_w=1080, target
     # Стандартизація відеопотоку (Додано -video_track_timescale 90000)
     cmd.extend([
         '-c:v', 'libx264', '-pix_fmt', 'yuv420p',
+        '-crf', str(VIDEO_CRF), '-preset', VIDEO_PRESET,
         '-r', str(FINAL_FPS),
-        '-b:v', '3000k', '-maxrate', '4500k', '-bufsize', '9000k',
+        '-maxrate', VIDEO_MAXRATE, '-bufsize', VIDEO_BUFSIZE,
         '-video_track_timescale', '90000'
     ])
     
     # Стандартизація аудіопотоку (Примусово заганяємо в 44100Hz та Stereo для сумісності з фото)
     if has_audio:
-        cmd.extend(['-map', '0:a', '-c:a', 'aac', '-b:a', '128k', '-ar', '44100', '-ac', '2'])
+        cmd.extend(['-map', '0:a', '-c:a', 'aac', '-b:a', AUDIO_BITRATE, '-ar', '44100', '-ac', '2'])
     else:
-        cmd.extend(['-map', '3:a', '-c:a', 'aac', '-b:a', '128k', '-ar', '44100', '-ac', '2', '-shortest'])
+        cmd.extend(['-map', '3:a', '-c:a', 'aac', '-b:a', AUDIO_BITRATE, '-ar', '44100', '-ac', '2', '-shortest'])
         
     cmd.append(output_path)
     
@@ -385,10 +393,11 @@ def process_image_item(input_path, output_path, text_info, duration=4.0, target_
             '-filter_complex', filter_complex,
             '-map', '[outv]', '-map', '3:a',
             '-c:v', 'libx264', '-t', str(duration),
-            '-pix_fmt', 'yuv420p', '-r', str(FINAL_FPS),
-            '-b:v', '3000k', '-maxrate', '4500k', '-bufsize', '9000k',
+            '-pix_fmt', 'yuv420p', '-crf', str(VIDEO_CRF),
+            '-preset', VIDEO_PRESET, '-r', str(FINAL_FPS),
+            '-maxrate', VIDEO_MAXRATE, '-bufsize', VIDEO_BUFSIZE,
             '-video_track_timescale', '90000',
-            '-c:a', 'aac', '-b:a', '128k', '-ar', '44100', '-ac', '2',
+            '-c:a', 'aac', '-b:a', AUDIO_BITRATE, '-ar', '44100', '-ac', '2',
             '-shortest',
             output_path
         ]
@@ -522,7 +531,7 @@ def add_background_music(input_path, output_path, drive_service=None, music_fold
             cmd.extend([
                 '-filter_complex', filter_complex,
                 '-map', '0:v', '-map', '[aout]',
-                '-c:v', 'copy', '-c:a', 'aac', '-b:a', '128k',
+                '-c:v', 'copy', '-c:a', 'aac', '-b:a', AUDIO_BITRATE,
                 '-shortest', output_path
             ])
         else:
@@ -532,7 +541,7 @@ def add_background_music(input_path, output_path, drive_service=None, music_fold
             cmd.extend([
                 '-filter_complex', filter_complex,
                 '-map', '0:v', '-map', '[aout]',
-                '-c:v', 'copy', '-c:a', 'aac', '-b:a', '128k',
+                '-c:v', 'copy', '-c:a', 'aac', '-b:a', AUDIO_BITRATE,
                 '-shortest', output_path
             ])
 
