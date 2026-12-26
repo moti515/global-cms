@@ -17,13 +17,20 @@ on:
         default: false
         type: boolean
 
+# Один запуск за раз: cron і ручний запуск не публікуватимуть паралельно.
+concurrency:
+  group: tiktok-publisher
+  cancel-in-progress: false
+
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: 'true'
+  GEMINI_HEALTH_DIR: ${{ github.workspace }}/.cache/tiktok-gemini
   PYTHONUNBUFFERED: "1"  # ⚡ Вивід логів без затримок у реальному часі
 
 jobs:
   publish-video:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     
     permissions:
       contents: read
@@ -71,7 +78,17 @@ jobs:
     - name: Install Heavy Python Dependencies
       if: steps.preflight.outputs.should_run == 'true'
       run: |
-        pip install pillow-heif "moviepy<2.0" pilmoji
+        pip install pillow-heif "moviepy<2.0" pilmoji google-genai
+
+    # Пам'ять про впалі моделі Gemini між запусками (cooldown)
+    - name: Restore Gemini model health cache
+      if: steps.preflight.outputs.should_run == 'true'
+      uses: actions/cache/restore@v4
+      with:
+        path: .cache/tiktok-gemini
+        key: tiktok-gemini-health-${{ github.run_id }}
+        restore-keys: |
+          tiktok-gemini-health-
 
     # КРОК 5: Повний завантажувальний та монтажний скрипт
     - name: Run TikTok Automation Script
@@ -86,3 +103,10 @@ jobs:
       run: |
         cd tiktok
         python main_tiktok.py
+
+    - name: Save Gemini model health cache
+      if: always() && steps.preflight.outputs.should_run == 'true'
+      uses: actions/cache/save@v4
+      with:
+        path: .cache/tiktok-gemini
+        key: tiktok-gemini-health-${{ github.run_id }}
